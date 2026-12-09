@@ -1,16 +1,12 @@
 package org.moontechlab.selenetv.screen.tab
 
 import android.util.Log
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
@@ -26,9 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -51,7 +48,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -60,7 +56,6 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Devices
@@ -76,6 +71,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.moontechlab.selenetv.RemoteTextSink
 import org.moontechlab.selenetv.data.Repositories
 import org.moontechlab.selenetv.model.AggregatedSearchResult
 import org.moontechlab.selenetv.model.SearchResult
@@ -84,6 +80,8 @@ import org.moontechlab.selenetv.model.titlesMatch
 import org.moontechlab.selenetv.service.SearchEvent
 import org.moontechlab.selenetv.service.SearchProgress
 import org.moontechlab.selenetv.service.SearchService
+import org.moontechlab.selenetv.service.SearchSuggestService
+import org.moontechlab.selenetv.service.SearchSuggestion
 import org.moontechlab.selenetv.ui.FilterDialog
 import org.moontechlab.selenetv.ui.SelectorOption
 import org.moontechlab.selenetv.ui.TransparentFilterOption
@@ -193,20 +191,20 @@ fun SearchTab(
     var dialogKey by remember { mutableStateOf<String?>(null) }
     
     // 焦点管理
-    val searchInputFocusRequester = focusRequester
+    val keyboardEntryFocusRequester = remember { FocusRequester() }
+    var lastFocusedKeyRequester by remember { mutableStateOf(keyboardEntryFocusRequester) }
+    val compactQueryFocusRequester = remember { FocusRequester() }
     val searchButtonFocusRequester = remember { FocusRequester() }
     val clearButtonFocusRequester = remember { FocusRequester() }
+    val suggestionsFocusRequester = remember { FocusRequester() }
     val historyFocusRequester = remember { FocusRequester() }
     val filterFocusRequester = remember { FocusRequester() }
     val resultsFocusRequester = remember { FocusRequester() }
-    
-    // 搜索区域顶部间距动画：96dp -> 0dp
-    val topSpacing by animateDpAsState(
-        targetValue = if (showHistory) 96.dp else 0.dp,
-        animationSpec = tween(durationMillis = 300),
-        label = "top_spacing"
-    )
-    
+
+    // 联想词状态
+    var suggestions by remember { mutableStateOf<List<SearchSuggestion>>(emptyList()) }
+    var isSuggestLoading by remember { mutableStateOf(false) }
+
     // 底部 padding
     val bottomPadding = (screenHeight / 2) - 67.5.dp
     
@@ -384,34 +382,87 @@ fun SearchTab(
         searchHistory = listOf(keyword) + searchHistory.filter { it != keyword }
     }
     
+    // 仅在 showHistory 实际切换后异步移交焦点（首次进入 SearchTab 不抢 TabSwitcher 焦点）
+    var previousShowHistory by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(showHistory) {
+        val prev = previousShowHistory
+        previousShowHistory = showHistory
+        if (prev != null && prev != showHistory) {
+            delay(60)
+            if (showHistory) {
+                runCatching { keyboardEntryFocusRequester.requestFocus() }
+            } else {
+                runCatching { searchButtonFocusRequester.requestFocus() }
+            }
+        }
+    }
+
+    // 输入变化时防抖拉取爱奇艺拼音首字母联想；命中缓存时零延迟展示
+    LaunchedEffect(searchQuery, showHistory) {
+        if (!showHistory || searchQuery.isBlank()) {
+            suggestions = emptyList()
+            isSuggestLoading = false
+            return@LaunchedEffect
+        }
+        val cached = SearchSuggestService.getCached(searchQuery)
+        if (cached != null) {
+            suggestions = cached
+            isSuggestLoading = false
+            return@LaunchedEffect
+        }
+        isSuggestLoading = true
+        delay(250)
+        val fetched = SearchSuggestService.fetchSuggestions(searchQuery)
+        suggestions = fetched
+        isSuggestLoading = false
+    }
+
+    // 在键盘阶段注册网络遥控文本接收器，支持手机扫码直接发送汉字
+    DisposableEffect(showHistory) {
+        if (showHistory) {
+            RemoteTextSink.sink = { incoming ->
+                val cleaned = incoming.trim()
+                if (cleaned.isNotEmpty()) {
+                    searchQuery += cleaned
+                }
+            }
+        }
+        onDispose {
+            if (showHistory) {
+                RemoteTextSink.sink = null
+            }
+        }
+    }
+
     // 执行搜索
     val performSearch: (String) -> Unit = { query ->
-        if (query.isNotBlank()) {
+        val trimmed = query.trim()
+        if (trimmed.isNotEmpty()) {
+            searchQuery = trimmed
             showHistory = false
-            searchButtonFocusRequester.requestFocus()
             // 更新本地搜索历史
-            updateLocalSearchHistory(query)
+            updateLocalSearchHistory(trimmed)
             coroutineScope.launch {
-                // 同步到服务器
+                // 同步到服务器/本地仓库
                 try {
                     withContext(Dispatchers.IO) {
-                        Repositories.userData().addSearchHistory(query)
+                        Repositories.userData().addSearchHistory(trimmed)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "添加搜索历史失败: ${e.message}")
                 }
-                delay(300) // 等待动画完成
+                delay(200)
                 rawSearchResults = emptyList()
                 allSearchResults = emptyList()
                 searchProgress = null
                 isSearching = true
                 focusedRowIndex = 0
                 filterState = SearchFilterState() // 重置筛选状态
-                SearchService.startSearch(query)
+                SearchService.startSearch(trimmed)
             }
         }
     }
-    
+
     // 来自详情页「去搜索」的初始查询：填入搜索框并立即检索，随后清空避免重复触发
     LaunchedEffect(initialQuery) {
         val q = initialQuery
@@ -424,29 +475,7 @@ fun SearchTab(
 
     // 点击历史标签
     val onHistoryTagClick: (String) -> Unit = { keyword ->
-        searchQuery = keyword
-        showHistory = false
-        searchButtonFocusRequester.requestFocus()
-        // 更新本地搜索历史
-        updateLocalSearchHistory(keyword)
-        coroutineScope.launch {
-            // 同步到服务器
-            try {
-                withContext(Dispatchers.IO) {
-                    Repositories.userData().addSearchHistory(keyword)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "添加搜索历史失败: ${e.message}")
-            }
-            delay(300) // 等待动画完成
-            rawSearchResults = emptyList()
-            allSearchResults = emptyList()
-            searchProgress = null
-            isSearching = true
-            focusedRowIndex = 0
-            filterState = SearchFilterState() // 重置筛选状态
-            SearchService.startSearch(keyword)
-        }
+        performSearch(keyword)
     }
     
     // 卡片聚焦回调
@@ -473,6 +502,7 @@ fun SearchTab(
         )
     }
     
+    val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
     CompositionLocalProvider(
         LocalBringIntoViewSpec provides disabledBringIntoViewSpec
     ) {
@@ -481,70 +511,105 @@ fun SearchTab(
                 .fillMaxSize()
                 .verticalScroll(scrollState)
                 .padding(horizontal = gridLayout.horizontalPadding)
-                .padding(bottom = bottomPadding)
+                .padding(bottom = if (showHistory) 24.dp else bottomPadding)
         ) {
             // 顶部留出 TabSwitcher 的空间
             Spacer(modifier = Modifier.height(84.dp))
-            
-            // 搜索区域顶部间距动画
-            Spacer(modifier = Modifier.height(topSpacing))
-            
-            // 搜索框和搜索按钮
-            SearchInputSection(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                onSearch = { performSearch(searchQuery) },
-                onClear = {
-                    // 清空搜索结果，回到初始状态
-                    SearchService.stopSearch()
-                    rawSearchResults = emptyList()
-                    allSearchResults = emptyList()
-                    searchProgress = null
-                    isSearching = false
-                    focusedRowIndex = 0
-                    filterState = SearchFilterState()
-                    showHistory = true
-                    searchQuery = ""
-                    coroutineScope.launch {
-                        scrollState.animateScrollTo(0)
-                        searchInputFocusRequester.requestFocus()
-                    }
-                },
-                showClearButton = !showHistory,
-                inputFocusRequester = searchInputFocusRequester,
-                buttonFocusRequester = searchButtonFocusRequester,
-                clearButtonFocusRequester = clearButtonFocusRequester,
-                onNavigateDown = { 
-                    if (showHistory && searchHistory.isNotEmpty()) {
-                        historyFocusRequester.requestFocus() 
-                    } else if (allSearchResults.isNotEmpty()) {
-                        filterFocusRequester.requestFocus()
-                    } else if (rows.isNotEmpty()) {
-                        resultsFocusRequester.requestFocus()
-                    }
-                }
-            )
-            
-            // 搜索历史区域 - 带动画隐藏
-            AnimatedVisibility(
-                visible = showHistory && searchHistory.isNotEmpty(),
-                exit = fadeOut(animationSpec = tween(300)) + shrinkVertically(animationSpec = tween(300))
-            ) {
-                Column {
-                    Spacer(modifier = Modifier.height(32.dp))
-                    SearchHistorySection(
-                        history = searchHistory,
-                        onTagClick = onHistoryTagClick,
-                        focusRequester = historyFocusRequester,
-                        onNavigateUp = { searchInputFocusRequester.requestFocus() }
+
+            if (showHistory) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(32.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    // 左侧：TV 专属 26 字母全键盘
+                    TvAlphaNumericKeyboard(
+                        query = searchQuery,
+                        onAppendChar = { ch -> searchQuery += ch },
+                        onBackspace = {
+                            if (searchQuery.isNotEmpty()) {
+                                searchQuery = searchQuery.dropLast(1)
+                            }
+                        },
+                        onClear = { searchQuery = "" },
+                        onSearch = { performSearch(searchQuery) },
+                        entryFocusRequester = focusRequester,
+                        keyboardEntryFocusRequester = keyboardEntryFocusRequester,
+                        onKeyFocused = { requester -> lastFocusedKeyRequester = requester },
+                        onNavigateRight = {
+                            if (searchQuery.isNotBlank()) {
+                                runCatching { suggestionsFocusRequester.requestFocus() }
+                            } else if (searchHistory.isNotEmpty()) {
+                                runCatching { historyFocusRequester.requestFocus() }
+                            }
+                        },
                     )
+
+                    // 右侧：实时联想（有输入时）或搜索历史（空输入时）
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isNotBlank()) {
+                            SearchSuggestionsSection(
+                                query = searchQuery,
+                                suggestions = suggestions,
+                                isLoading = isSuggestLoading,
+                                bringIntoViewSpec = defaultBringIntoViewSpec,
+                                firstItemFocusRequester = suggestionsFocusRequester,
+                                onSuggestionClick = { title -> performSearch(title) },
+                                onNavigateLeft = {
+                                    runCatching { lastFocusedKeyRequester.requestFocus() }
+                                },
+                            )
+                        } else if (searchHistory.isNotEmpty()) {
+                            SearchHistorySection(
+                                history = searchHistory,
+                                onTagClick = onHistoryTagClick,
+                                focusRequester = historyFocusRequester,
+                                onNavigateUp = null,
+                            )
+                        } else {
+                            SearchKeyboardGuide()
+                        }
+                    }
                 }
-            }
-            
-            // 搜索结果区域
-            if (!showHistory) {
+            } else {
+                // 结果页顶部紧凑搜索栏
+                CompactSearchResultBar(
+                    query = searchQuery,
+                    onEditQuery = {
+                        SearchService.stopSearch()
+                        isSearching = false
+                        showHistory = true
+                        coroutineScope.launch { scrollState.animateScrollTo(0) }
+                    },
+                    onClear = {
+                        SearchService.stopSearch()
+                        rawSearchResults = emptyList()
+                        allSearchResults = emptyList()
+                        searchProgress = null
+                        isSearching = false
+                        focusedRowIndex = 0
+                        filterState = SearchFilterState()
+                        searchQuery = ""
+                        showHistory = true
+                        coroutineScope.launch { scrollState.animateScrollTo(0) }
+                    },
+                    onSearch = { performSearch(searchQuery) },
+                    queryPillFocusRequester = compactQueryFocusRequester,
+                    externalFocusRequester = focusRequester,
+                    clearButtonFocusRequester = clearButtonFocusRequester,
+                    searchButtonFocusRequester = searchButtonFocusRequester,
+                    onNavigateDown = {
+                        if (allSearchResults.isNotEmpty()) {
+                            filterFocusRequester.requestFocus()
+                        } else if (rows.isNotEmpty()) {
+                            resultsFocusRequester.requestFocus()
+                        }
+                    },
+                )
+
                 Spacer(modifier = Modifier.height(24.dp))
-                
+
                 // 搜索进度和筛选区域
                 if (searchProgress != null || allSearchResults.isNotEmpty()) {
                     SearchFilterSection(
@@ -557,7 +622,7 @@ fun SearchTab(
                         transparentFocusedKey = transparentFocusedKey,
                         focusRequester = filterFocusRequester,
                         onNavigateUp = { searchButtonFocusRequester.requestFocus() },
-                        onNavigateDown = { 
+                        onNavigateDown = {
                             if (rows.isNotEmpty()) {
                                 resultsFocusRequester.requestFocus()
                             }
@@ -565,7 +630,7 @@ fun SearchTab(
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                 }
-                
+
                 // 结果网格
                 if (rows.isNotEmpty()) {
                     SearchResultsGrid(
@@ -930,86 +995,565 @@ private fun SearchGridRow(
     }
 }
 
+private val KEYBOARD_KEYS = ('A'..'Z').toList() + ('0'..'9').toList()
+
 /**
- * 搜索输入区域
+ * TV 端 26 字母 + 数字全键盘（6 列 × 6 行），纯 D-pad 操作，不弹系统软键盘。
  */
 @Composable
-private fun SearchInputSection(
+private fun TvAlphaNumericKeyboard(
     query: String,
-    onQueryChange: (String) -> Unit,
-    onSearch: () -> Unit,
+    onAppendChar: (String) -> Unit,
+    onBackspace: () -> Unit,
     onClear: () -> Unit,
-    showClearButton: Boolean,
-    inputFocusRequester: FocusRequester,
-    buttonFocusRequester: FocusRequester,
-    clearButtonFocusRequester: FocusRequester,
-    onNavigateDown: () -> Unit
+    onSearch: () -> Unit,
+    entryFocusRequester: FocusRequester,
+    keyboardEntryFocusRequester: FocusRequester,
+    onKeyFocused: (FocusRequester) -> Unit,
+    onNavigateRight: () -> Unit,
 ) {
-    // 跟踪清空按钮的焦点状态
-    var isClearButtonFocused by remember { mutableStateOf(false) }
-    
+    val keyFocusRequesters = remember { List(KEYBOARD_KEYS.size) { FocusRequester() } }
+    val rows = remember { KEYBOARD_KEYS.chunked(6) }
+
+    Column(
+        modifier = Modifier.width(410.dp),
+    ) {
+        // 顶部输入展示条（非可编辑 TextField，不唤起系统 IME；支持手机遥控输入）
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .background(
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                .border(
+                    width = 1.dp,
+                    color = Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                .padding(horizontal = 16.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (query.isEmpty()) {
+                Text(
+                    text = "点按字母输入拼音首字母，如 lldq",
+                    color = Color.White.copy(alpha = 0.45f),
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = query,
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 功能键行：退格 / 清空 / 搜索（不拦截 DirectionUp，允许上键回到 TabSwitcher）
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KeyboardActionKey(
+                label = "退格",
+                onClick = onBackspace,
+                modifier = Modifier.weight(1f),
+            )
+            KeyboardActionKey(
+                label = "清空",
+                onClick = onClear,
+                modifier = Modifier.weight(1f),
+            )
+            KeyboardActionKey(
+                label = "搜索",
+                isPrimary = true,
+                onClick = onSearch,
+                modifier = Modifier
+                    .weight(1f)
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
+                            onNavigateRight()
+                            true
+                        } else false
+                    },
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 6 列 × 6 行字符网格
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            rows.forEachIndexed { rowIdx, rowKeys ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    rowKeys.forEachIndexed { colIdx, ch ->
+                        val flatIdx = rowIdx * 6 + colIdx
+                        val keyRequester = keyFocusRequesters[flatIdx]
+                        val isEntry = flatIdx == 0
+                        val isRightEdge = colIdx == rowKeys.lastIndex
+
+                        KeyboardCharKey(
+                            label = ch.toString(),
+                            onClick = { onAppendChar(ch.lowercase()) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(
+                                    if (isEntry) {
+                                        Modifier
+                                            .focusRequester(entryFocusRequester)
+                                            .focusRequester(keyboardEntryFocusRequester)
+                                    } else Modifier
+                                )
+                                .focusRequester(keyRequester)
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused) {
+                                        onKeyFocused(keyRequester)
+                                    }
+                                }
+                                .then(
+                                    if (isRightEdge) {
+                                        Modifier.onPreviewKeyEvent { keyEvent ->
+                                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
+                                                onNavigateRight()
+                                                true
+                                            } else false
+                                        }
+                                    } else Modifier
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyboardActionKey(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isPrimary: Boolean = false,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f),
+        label = "keyboard_action_scale",
+    )
+
+    val containerColor = when {
+        isFocused -> Color.White
+        isPrimary -> Color(0x334CAF50)
+        else -> Color.White.copy(alpha = 0.08f)
+    }
+    val textColor = when {
+        isFocused -> Color(0xFF0A0A0A)
+        isPrimary -> Color(0xFF4CAF50)
+        else -> Color.White
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier
+            .height(40.dp)
+            .onFocusChanged { isFocused = it.isFocused }
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+        shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(10.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = containerColor,
+            focusedContainerColor = Color.White,
+        ),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = textColor,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyboardCharKey(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.05f else 1f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f),
+        label = "keyboard_char_scale",
+    )
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier
+            .height(46.dp)
+            .onFocusChanged { isFocused = it.isFocused }
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+        shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(10.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (isFocused) Color.White else Color.White.copy(alpha = 0.08f),
+            focusedContainerColor = Color.White,
+        ),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (isFocused) Color(0xFF0A0A0A) else Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+/**
+ * 右侧搜索联想列表（固定高度嵌套在父滚动容器内，恢复默认 BringIntoViewSpec 支持上下滚动）。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchSuggestionsSection(
+    query: String,
+    suggestions: List<SearchSuggestion>,
+    isLoading: Boolean,
+    bringIntoViewSpec: BringIntoViewSpec,
+    firstItemFocusRequester: FocusRequester,
+    onSuggestionClick: (String) -> Unit,
+    onNavigateLeft: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "搜索联想",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = if (isLoading) "联想中..." else "选中直接搜索",
+                color = Color.White.copy(alpha = 0.55f),
+                fontSize = 12.sp,
+            )
+        }
+
+        if (suggestions.isEmpty()) {
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .background(Color.White.copy(alpha = 0.04f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "正在联想「$query」...",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 14.sp,
+                    )
+                }
+            } else {
+                SuggestionItemRow(
+                    title = "直接搜索「$query」",
+                    meta = "按确认键立即搜索",
+                    onClick = { onSuggestionClick(query) },
+                    modifier = Modifier
+                        .focusRequester(firstItemFocusRequester)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionLeft) {
+                                onNavigateLeft()
+                                true
+                            } else false
+                        },
+                )
+            }
+        } else {
+            CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(396.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(suggestions, key = { idx, item -> "${item.title}_$idx" }) { index, item ->
+                        SuggestionItemRow(
+                            title = item.title,
+                            meta = item.meta,
+                            onClick = { onSuggestionClick(item.title) },
+                            modifier = Modifier
+                                .then(if (index == 0) Modifier.focusRequester(firstItemFocusRequester) else Modifier)
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionLeft) {
+                                        onNavigateLeft()
+                                        true
+                                    } else false
+                                },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuggestionItemRow(
+    title: String,
+    meta: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.02f else 1f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f),
+        label = "suggestion_row_scale",
+    )
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { isFocused = it.isFocused }
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+        shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(12.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (isFocused) Color.White else Color.White.copy(alpha = 0.08f),
+            focusedContainerColor = Color.White,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 13.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                color = if (isFocused) Color(0xFF0A0A0A) else Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (meta.isNotEmpty()) {
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = meta,
+                    color = if (isFocused) Color(0xFF444444) else Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchKeyboardGuide() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp),
+    ) {
+        Text(
+            text = "拼音首字母搜索",
+            color = Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 12.dp),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
+                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                .padding(20.dp),
+        ) {
+            Text(
+                text = "点按左侧字母输入拼音首字母（如 LLDQ → 流浪地球），右侧将实时联想片名，选中确认即可搜全网资源；也支持手机扫码 Web 遥控器直接输入汉字。",
+                color = Color.White.copy(alpha = 0.65f),
+                fontSize = 14.sp,
+                lineHeight = 22.sp,
+            )
+        }
+    }
+}
+
+/**
+ * 结果页顶部紧凑搜索栏：展示当前搜索词（点击返回编辑）+ 清空 + 搜索按钮。
+ */
+@Composable
+private fun CompactSearchResultBar(
+    query: String,
+    onEditQuery: () -> Unit,
+    onClear: () -> Unit,
+    onSearch: () -> Unit,
+    queryPillFocusRequester: FocusRequester,
+    externalFocusRequester: FocusRequester,
+    clearButtonFocusRequester: FocusRequester,
+    searchButtonFocusRequester: FocusRequester,
+    onNavigateDown: () -> Unit,
+) {
+    var queryFocused by remember { mutableStateOf(false) }
+    var clearFocused by remember { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 32.dp, end = 32.dp),
         horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        SearchInputField(
-            value = query,
-            onValueChange = onQueryChange,
-            onClear = onClear,
-            showClearButton = showClearButton,
-            focusRequester = inputFocusRequester,
-            clearButtonFocusRequester = clearButtonFocusRequester,
-            onClearButtonFocusChanged = { isClearButtonFocused = it },
+        Surface(
+            onClick = onEditQuery,
             modifier = Modifier
                 .weight(1f)
                 .widthIn(max = 600.dp)
+                .height(42.dp)
+                .focusRequester(externalFocusRequester)
+                .focusRequester(queryPillFocusRequester)
+                .onFocusChanged { queryFocused = it.isFocused }
                 .onPreviewKeyEvent { keyEvent ->
                     if (keyEvent.type == KeyEventType.KeyDown) {
                         when (keyEvent.key) {
                             Key.DirectionRight -> {
-                                if (showClearButton) {
-                                    clearButtonFocusRequester.requestFocus()
-                                } else {
-                                    buttonFocusRequester.requestFocus()
-                                }
+                                clearButtonFocusRequester.requestFocus()
                                 true
                             }
                             Key.DirectionDown -> {
                                 onNavigateDown()
                                 true
                             }
-                            Key.Enter -> {
-                                // 如果清空按钮获得焦点，不处理 Enter 键，让子组件处理
-                                if (isClearButtonFocused) {
-                                    false
-                                } else {
-                                    onSearch()
-                                    true
-                                }
+                            else -> false
+                        }
+                    } else false
+                },
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+            shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(21.dp)),
+            colors = ClickableSurfaceDefaults.colors(
+                containerColor = if (queryFocused) Color.White else Color.White.copy(alpha = 0.08f),
+                focusedContainerColor = Color.White,
+            ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = query.ifBlank { "点击输入关键词" },
+                    color = if (queryFocused) Color(0xFF0A0A0A) else Color.White,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = "点击修改",
+                    color = if (queryFocused) Color(0xFF444444) else Color.White.copy(alpha = 0.5f),
+                    fontSize = 12.sp,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Surface(
+            onClick = onClear,
+            modifier = Modifier
+                .size(42.dp)
+                .focusRequester(clearButtonFocusRequester)
+                .onFocusChanged { clearFocused = it.isFocused }
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.type == KeyEventType.KeyDown) {
+                        when (keyEvent.key) {
+                            Key.DirectionLeft -> {
+                                queryPillFocusRequester.requestFocus()
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                searchButtonFocusRequester.requestFocus()
+                                true
+                            }
+                            Key.DirectionDown -> {
+                                onNavigateDown()
+                                true
                             }
                             else -> false
                         }
                     } else false
-                }
-        )
-        
-        Spacer(modifier = Modifier.width(16.dp))
-        
+                },
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
+            shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(21.dp)),
+            colors = ClickableSurfaceDefaults.colors(
+                containerColor = if (clearFocused) Color.White else Color.White.copy(alpha = 0.12f),
+                focusedContainerColor = Color.White,
+            ),
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "清空",
+                    tint = if (clearFocused) Color(0xFF0A0A0A) else Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
         SearchButton(
             onClick = onSearch,
-            focusRequester = buttonFocusRequester,
+            focusRequester = searchButtonFocusRequester,
             modifier = Modifier.onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type == KeyEventType.KeyDown) {
                     when (keyEvent.key) {
                         Key.DirectionLeft -> {
-                            if (showClearButton) {
-                                clearButtonFocusRequester.requestFocus()
-                            } else {
-                                inputFocusRequester.requestFocus()
-                            }
+                            clearButtonFocusRequester.requestFocus()
                             true
                         }
                         Key.DirectionDown -> {
@@ -1019,118 +1563,8 @@ private fun SearchInputSection(
                         else -> false
                     }
                 } else false
-            }
+            },
         )
-    }
-}
-
-/**
- * 搜索输入框
- */
-@Composable
-private fun SearchInputField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    onClear: () -> Unit,
-    showClearButton: Boolean,
-    focusRequester: FocusRequester,
-    clearButtonFocusRequester: FocusRequester,
-    onClearButtonFocusChanged: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var isFocused by remember { mutableStateOf(false) }
-    
-    Box(
-        modifier = modifier
-            .height(42.dp)
-            .background(
-                color = Color.White.copy(alpha = 0.08f),
-                shape = RoundedCornerShape(21.dp)
-            )
-            .then(
-                if (isFocused) {
-                    Modifier.background(
-                        color = Color.White.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(21.dp)
-                    )
-                } else Modifier
-            )
-            .padding(start = 18.dp, end = if (showClearButton) 8.dp else 18.dp),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(focusRequester)
-                    .onFocusChanged { focusState ->
-                        isFocused = focusState.isFocused
-                    },
-                textStyle = TextStyle(
-                    color = Color.White,
-                    fontSize = 16.sp
-                ),
-                cursorBrush = SolidColor(Color.White),
-                singleLine = true,
-                decorationBox = { innerTextField ->
-                    Box {
-                        if (value.isEmpty()) {
-                            Text(
-                                text = "输入关键词搜索",
-                                color = Color.White.copy(alpha = 0.5f),
-                                fontSize = 16.sp
-                            )
-                        }
-                        innerTextField()
-                    }
-                }
-            )
-            
-            // 清空按钮 - X 图标
-            if (showClearButton) {
-                var clearFocused by remember { mutableStateOf(false) }
-                Surface(
-                    onClick = { onClear() },
-                    modifier = Modifier
-                        .focusRequester(clearButtonFocusRequester)
-                        .onFocusChanged { 
-                            clearFocused = it.isFocused
-                            onClearButtonFocusChanged(it.isFocused)
-                        }
-                        .size(28.dp)
-                        .onPreviewKeyEvent { keyEvent ->
-                            // 阻止 Enter 键冒泡到父级触发搜索
-                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Enter) {
-                                onClear()
-                                true
-                            } else false
-                        },
-                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.1f),
-                    shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(14.dp)),
-                    colors = ClickableSurfaceDefaults.colors(
-                        containerColor = Color.Transparent,
-                        focusedContainerColor = Color.White.copy(alpha = 0.2f)
-                    )
-                ) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "清空",
-                            tint = if (clearFocused) Color.White else Color.White.copy(alpha = 0.6f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1202,7 +1636,7 @@ private fun SearchHistorySection(
     history: List<String>,
     onTagClick: (String) -> Unit,
     focusRequester: FocusRequester,
-    onNavigateUp: () -> Unit
+    onNavigateUp: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -1229,12 +1663,14 @@ private fun SearchHistorySection(
                 HistoryTag(
                     keyword = keyword,
                     onClick = { onTagClick(keyword) },
-                    modifier = Modifier.onPreviewKeyEvent { keyEvent ->
-                        if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionUp) {
-                            onNavigateUp()
-                            true
-                        } else false
-                    }
+                    modifier = if (onNavigateUp != null) {
+                        Modifier.onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionUp) {
+                                onNavigateUp()
+                                true
+                            } else false
+                        }
+                    } else Modifier
                 )
             }
         }
