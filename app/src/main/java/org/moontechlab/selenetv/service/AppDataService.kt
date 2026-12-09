@@ -44,6 +44,12 @@ object AppDataService {
     private const val KEY_DANMAKU_FONT = "danmaku_font_scale"        // 字号倍率 Float
     private const val KEY_DANMAKU_DENSITY = "danmaku_density_pct"    // 显示密度 % Int
     private const val KEY_DANMAKU_ANTIOVERLAP = "danmaku_anti_overlap" // 防重叠 Boolean
+    private const val KEY_PURITY_CHECK_ENABLED = "purity_check_enabled"
+    private const val KEY_FRAME_WATERMARK_CHECK_ENABLED = "frame_watermark_check_enabled"
+    private const val KEY_AI_VISION_BASE_URL = "ai_vision_base_url"
+    private const val KEY_AI_VISION_API_KEY = "ai_vision_api_key"
+    private const val KEY_AI_VISION_MODEL = "ai_vision_model"
+    private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
 
     private lateinit var prefs: SharedPreferences
 
@@ -77,6 +83,25 @@ object AppDataService {
     // 低内存设备（约 ≤2GB 或系统 low-ram 标记）缓存：用于下调弹幕缓存上限/默认密度，缓解低端机卡顿与内存压力。
     @Volatile
     private var lowRamCache: Boolean = false
+
+    // AI 去广告优选配置（仅读内存缓存，JVM 单测未调 init 时安全使用默认值）
+    @Volatile
+    private var purityCheckEnabledCache: Boolean = true
+
+    @Volatile
+    private var frameWatermarkCheckEnabledCache: Boolean = true
+
+    @Volatile
+    private var aiVisionBaseUrlCache: String = ""
+
+    @Volatile
+    private var aiVisionApiKeyCache: String = ""
+
+    @Volatile
+    private var aiVisionModelCache: String = ""
+
+    @Volatile
+    private var autoSkipAdEnabledCache: Boolean = true
 
     /**
      * 初始化服务，需要在 Application 中调用
@@ -121,6 +146,12 @@ object AppDataService {
             densityPct = prefs.getInt(KEY_DANMAKU_DENSITY, if (lowRamCache) 50 else d.densityPct),
             antiOverlap = prefs.getBoolean(KEY_DANMAKU_ANTIOVERLAP, d.antiOverlap),
         )
+        purityCheckEnabledCache = prefs.getBoolean(KEY_PURITY_CHECK_ENABLED, true)
+        frameWatermarkCheckEnabledCache = prefs.getBoolean(KEY_FRAME_WATERMARK_CHECK_ENABLED, true)
+        aiVisionBaseUrlCache = prefs.getString(KEY_AI_VISION_BASE_URL, "") ?: ""
+        aiVisionApiKeyCache = prefs.getString(KEY_AI_VISION_API_KEY, "") ?: ""
+        aiVisionModelCache = prefs.getString(KEY_AI_VISION_MODEL, "") ?: ""
+        autoSkipAdEnabledCache = prefs.getBoolean(KEY_AUTO_SKIP_AD_ENABLED, true)
         // 每次启动生成新的 session token
         generateSessionToken()
     }
@@ -706,5 +737,55 @@ object AppDataService {
 
     fun setUpdatePostponedUntilSync(until: Long) {
         prefs.edit().putLong(KEY_UPDATE_POSTPONED_UNTIL, until).apply()
+    }
+
+    // ==================== AI 去广告优选 ====================
+
+    fun isPurityCheckEnabledSync(): Boolean = purityCheckEnabledCache
+
+    suspend fun savePurityCheckEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_PURITY_CHECK_ENABLED, enabled).apply()
+        purityCheckEnabledCache = enabled
+    }
+
+    fun isFrameWatermarkCheckEnabledSync(): Boolean = frameWatermarkCheckEnabledCache
+
+    suspend fun saveFrameWatermarkCheckEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_FRAME_WATERMARK_CHECK_ENABLED, enabled).apply()
+        frameWatermarkCheckEnabledCache = enabled
+    }
+
+    fun getAiVisionBaseUrlSync(): String = aiVisionBaseUrlCache
+
+    suspend fun saveAiVisionBaseUrl(url: String) = withContext(Dispatchers.IO) {
+        val clean = url.trim()
+        prefs.edit().putString(KEY_AI_VISION_BASE_URL, clean).apply()
+        aiVisionBaseUrlCache = clean
+    }
+
+    fun getAiVisionApiKeySync(): String = aiVisionApiKeyCache
+
+    suspend fun saveAiVisionApiKey(apiKey: String) = withContext(Dispatchers.IO) {
+        val clean = apiKey.trim()
+        prefs.edit().putString(KEY_AI_VISION_API_KEY, clean).apply()
+        aiVisionApiKeyCache = clean
+    }
+
+    fun getAiVisionModelSync(): String = aiVisionModelCache
+
+    suspend fun saveAiVisionModel(model: String) = withContext(Dispatchers.IO) {
+        val clean = model.trim()
+        prefs.edit().putString(KEY_AI_VISION_MODEL, clean).apply()
+        aiVisionModelCache = clean
+    }
+
+    fun hasAiVisionConfigSync(): Boolean =
+        aiVisionBaseUrlCache.isNotBlank() && aiVisionApiKeyCache.isNotBlank()
+
+    fun isAutoSkipAdEnabledSync(): Boolean = autoSkipAdEnabledCache
+
+    suspend fun saveAutoSkipAdEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_AUTO_SKIP_AD_ENABLED, enabled).apply()
+        autoSkipAdEnabledCache = enabled
     }
 }

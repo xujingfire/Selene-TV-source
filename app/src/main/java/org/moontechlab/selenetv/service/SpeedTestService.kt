@@ -15,10 +15,12 @@ import okhttp3.Callback
 import okhttp3.Request
 import okhttp3.Response
 import org.moontechlab.selenetv.model.SearchResult
+import org.moontechlab.selenetv.model.SourcePurity
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
 import java.io.IOException
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -45,7 +47,10 @@ object SpeedTestService {
     private const val SEGMENT_BYTE_BUDGET = 512 * 1024 // 每分片最多采样字节数（512KB）
     private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024 // m3u8 文本读取上限（防异常大响应 OOM）
     private const val MAX_CONCURRENT_SOURCES = 6      // 源级并发上限
+    private const val MAX_CONCURRENT_VISUAL = 2       // 端侧抽帧/AI 视觉并发上限（保护低内存盒子的硬解器）
     private const val PER_SOURCE_TIMEOUT_MS = 8000L   // 单源协程超时
+    private const val VISUAL_VERIFY_TIMEOUT_MS = 5000L // 单源视觉复核超时
+    private const val VISUAL_TOP_K = 3                // 仅复核前 N 名 CLEAN 候选源
     private const val CALL_TIMEOUT_MS = 8000L         // 单次 HTTP 调用硬上限
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
@@ -61,6 +66,9 @@ object SpeedTestService {
     /** 限制同时进行测速的源数量。 */
     private val sourceGate = Semaphore(MAX_CONCURRENT_SOURCES)
 
+    /** 限制同时进行抽帧与视觉分析的源数量。 */
+    private val visualGate = Semaphore(MAX_CONCURRENT_VISUAL)
+
     /** 选要测的链接：优先第二集，否则第一集，无集数返回 null。 */
     fun testUrl(source: SearchResult): String? = when {
         source.episodes.size >= 2 -> source.episodes[1]
@@ -70,15 +78,20 @@ object SpeedTestService {
 
     /**
      * 并发测速全部源。每个源测完（成功或失败）立即通过 [onResult] 回调，便于 UI 实时出分。
-     * 挂起直到全部完成；调用方取消协程即中断测速（已出的结果保留，在途下载即时放手）。
+     * 基础测速完成后，若开启了端侧水印检测或配置了 AI 视觉 API，会对排名前 [VISUAL_TOP_K] 的
+     * [SourcePurity.CLEAN] 源做二次视觉复核并实时回写降权。
      */
     suspend fun testAll(
         sources: List<SearchResult>,
         onResult: (key: String, result: SourceSpeed) -> Unit,
     ) = coroutineScope {
+        val phase1Results = ConcurrentHashMap<String, SourceSpeed>()
+        val urlByKey = ConcurrentHashMap<String, String>()
+
         sources.mapNotNull { source ->
             val url = testUrl(source) ?: return@mapNotNull null
             val key = "${source.source}+${source.id}"
+            urlByKey[key] = url
             async(Dispatchers.IO) {
                 // 单个源的任何异常（非法 URL、读取中断、解析失败等）都只记 FAILED，
                 // 绝不能逃逸到主线程 scope 导致整个 App 闪退。
@@ -91,43 +104,142 @@ object SpeedTestService {
                 } catch (_: Exception) {
                     SourceSpeed(state = SpeedTestState.FAILED)
                 }
+                phase1Results[key] = result
                 onResult(key, result)
             }
         }.awaitAll()
+
+        // Phase 2：深度视觉二次复核（抽帧黑边水印 / AI 视觉识别）
+        val needVisualVerify = AppDataService.isPurityCheckEnabledSync() &&
+            (AppDataService.isFrameWatermarkCheckEnabledSync() || AppDataService.hasAiVisionConfigSync())
+        if (!needVisualVerify) return@coroutineScope
+
+        val batchMaxSpeed = maxSpeed(phase1Results.values)
+        val topClean = phase1Results.entries
+            .filter { it.value.state == SpeedTestState.DONE && it.value.purity == SourcePurity.CLEAN }
+            .sortedByDescending { score(it.value, batchMaxSpeed) }
+            .take(VISUAL_TOP_K)
+        if (topClean.isEmpty()) return@coroutineScope
+
+        topClean.map { (key, baseResult) ->
+            val streamUrl = urlByKey[key] ?: return@map null
+            async(Dispatchers.IO) {
+                val updated = try {
+                    visualGate.withPermit {
+                        withTimeoutOrNull(VISUAL_VERIFY_TIMEOUT_MS) {
+                            visualVerify(streamUrl, baseResult)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (updated != null) {
+                    onResult(key, updated)
+                }
+            }
+        }.filterNotNull().awaitAll()
     }
 
-    /** 解析单条 m3u8 的分辨率与下载速度。任何环节异常 → FAILED。 */
+    private suspend fun visualVerify(streamUrl: String, baseResult: SourceSpeed): SourceSpeed? {
+        val frames = FrameWatermarkDetector.sampleTwoFrames(streamUrl) ?: return null
+        val (frameA, frameB) = frames
+        return try {
+            if (AppDataService.hasAiVisionConfigSync()) {
+                val verdict = AiVisionService.inspectFrames(frameA, frameB)
+                if (verdict != null) {
+                    return if (verdict.hasSplicedAd || verdict.hasAdWatermark) {
+                        val defaultReason = if (verdict.hasSplicedAd) "AI 识别含插播广告" else "AI 识别含固定水印"
+                        baseResult.copy(
+                            purity = SourcePurity.HAS_AD,
+                            purityReason = verdict.reason.ifEmpty { defaultReason },
+                        )
+                    } else {
+                        null // AI 裁定纯净，避免端侧误报
+                    }
+                }
+            }
+            if (AppDataService.isFrameWatermarkCheckEnabledSync()) {
+                val pxA = FrameWatermarkDetector.toFramePixels(frameA)
+                val pxB = FrameWatermarkDetector.toFramePixels(frameB)
+                val det = FrameWatermarkDetector.detectStaticWatermark(pxA, pxB)
+                if (det.hasStaticWatermark) {
+                    return baseResult.copy(
+                        purity = SourcePurity.SUSPECTED_AD,
+                        purityReason = det.reason,
+                    )
+                }
+            }
+            null
+        } finally {
+            runCatching { frameA.recycle() }
+            runCatching { frameB.recycle() }
+        }
+    }
+
+    /** 解析单条 m3u8 的分辨率、下载速度与切片纯净度。任何环节异常 → FAILED。 */
     private suspend fun probe(streamUrl: String): SourceSpeed = withContext(Dispatchers.IO) {
         val content = getText(streamUrl) ?: return@withContext SourceSpeed(state = SpeedTestState.FAILED)
-        val segments = parseSegments(content, streamUrl)
+        val variantUrl = HlsAdAnalyzer.extractFirstVariantUrl(content, streamUrl)
+        val (mediaUrl, mediaContent) = if (variantUrl != null) {
+            val sub = getText(variantUrl)
+            if (sub != null) variantUrl to sub else streamUrl to content
+        } else {
+            streamUrl to content
+        }
+
+        val segments = parseSegments(mediaContent, mediaUrl).ifEmpty { parseSegments(content, streamUrl) }
         if (segments.isEmpty()) return@withContext SourceSpeed(state = SpeedTestState.FAILED)
 
-        val declaredWidth = parseResolutionWidth(content)
+        val declaredWidth = parseResolutionWidth(content).takeIf { it > 0 } ?: parseResolutionWidth(mediaContent)
         val sample = measureDownloadSpeed(segments)
         // m3u8 未声明分辨率时,从首分片 TS 字节兜底解析;加密 HLS 先解密再探测
         val widthPx = if (declaredWidth > 0) {
             declaredWidth
         } else {
             val segmentBytes = sample.firstSegmentBytes
-            val plain = if (segmentBytes == null) null else decryptFirstSegmentIfNeeded(content, streamUrl, segmentBytes)
+            val plain = if (segmentBytes == null) null else decryptFirstSegmentIfNeeded(mediaContent, mediaUrl, segmentBytes)
             chooseWidth(0, plain, TsResolutionProbe::parseWidth)
         }
+
+        val (purity, adCount, purityReason) = if (AppDataService.isPurityCheckEnabledSync()) {
+            val report = HlsAdAnalyzer.analyze(mediaContent, mediaUrl)
+            if (report.hasAd) {
+                Triple(SourcePurity.HAS_AD, report.adSegmentCount, report.reasons.firstOrNull().orEmpty())
+            } else {
+                Triple(SourcePurity.CLEAN, 0, "")
+            }
+        } else {
+            Triple(SourcePurity.UNKNOWN, 0, "")
+        }
+
         SourceSpeed(
             state = SpeedTestState.DONE,
             widthPx = widthPx,
             speedKbps = sample.speedKbps,
             quality = qualityLabel(widthPx),
             speedLabel = speedLabel(sample.speedKbps),
+            purity = purity,
+            adSegmentCount = adCount,
+            purityReason = purityReason,
         )
     }
 
-    /** 综合分：分辨率 50% + 速度 50%，speed 按本批 [maxSpeed] 线性映射。失败源记 0。 */
+    /** 综合分：分辨率 50% + 速度 50% + 纯净度加权（>= 0）。失败源记 0。 */
     fun score(s: SourceSpeed, maxSpeed: Double): Double {
         if (s.state != SpeedTestState.DONE) return 0.0
-        return qualityScore(s.widthPx) * 0.5 + speedScore(s.speedKbps, maxSpeed) * 0.5
+        val base = qualityScore(s.widthPx) * 0.5 + speedScore(s.speedKbps, maxSpeed) * 0.5
+        val purityBonus = when (s.purity) {
+            SourcePurity.CLEAN -> 20.0
+            SourcePurity.SUSPECTED_AD -> -15.0
+            SourcePurity.HAS_AD -> -35.0
+            SourcePurity.UNKNOWN -> 0.0
+        }
+        return (base + purityBonus).coerceAtLeast(0.0)
     }
 
-    /** 排序键:DONE=score(0..100)、TESTING/null=-1、FAILED=-2。详情页/播放页统一重排用。 */
+    /** 排序键:DONE=score(>=0)、TESTING/null=-1、FAILED=-2。详情页/播放页统一重排用。 */
     fun rank(result: SourceSpeed?, maxSpeed: Double): Double = when {
         result == null || result.state == SpeedTestState.TESTING -> -1.0
         result.state == SpeedTestState.FAILED -> -2.0
@@ -140,6 +252,17 @@ object SpeedTestService {
         SpeedTestState.FAILED -> "超时"
         SpeedTestState.DONE ->
             listOf(speed.quality, speed.speedLabel).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { "未知" }
+    }
+
+    /** 纯净度角标文案（仅测速完成且已知纯净度时返回，其余 null）。 */
+    fun purityBadgeLabel(speed: SourceSpeed): String? {
+        if (speed.state != SpeedTestState.DONE) return null
+        return when (speed.purity) {
+            SourcePurity.CLEAN -> "纯净"
+            SourcePurity.SUSPECTED_AD -> "疑似广告"
+            SourcePurity.HAS_AD -> "含广告"
+            SourcePurity.UNKNOWN -> null
+        }
     }
 
     /**

@@ -178,6 +178,20 @@ fun SettingsTab(
     val subscriptionManagerFocusRequester = remember { FocusRequester() }
     val refreshSubscriptionFocusRequester = remember { FocusRequester() }
 
+    // AI 去广告优选配置
+    var purityCheckEnabled by remember { mutableStateOf(AppDataService.isPurityCheckEnabledSync()) }
+    var autoSkipAdEnabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
+    var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
+    var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
+    var aiVisionApiKey by remember { mutableStateOf(AppDataService.getAiVisionApiKeySync()) }
+    var aiVisionModel by remember { mutableStateOf(AppDataService.getAiVisionModelSync()) }
+    var showAiVisionBaseUrlDialog by remember { mutableStateOf(false) }
+    var showAiVisionApiKeyDialog by remember { mutableStateOf(false) }
+    var showAiVisionModelDialog by remember { mutableStateOf(false) }
+    val aiVisionBaseUrlFocusRequester = remember { FocusRequester() }
+    val aiVisionApiKeyFocusRequester = remember { FocusRequester() }
+    val aiVisionModelFocusRequester = remember { FocusRequester() }
+
     // 不在组合时自动抢焦点：与其他 Tab 一致，切到设置后焦点应停留在顶部 TabSwitcher，
     // 由 TabSwitcher.onNavigateDown → settingsFocusRequester 在按「下」键时再进入内容。
 
@@ -370,6 +384,57 @@ fun SettingsTab(
                     showDivider = false,
                     onClick = { showDanmakuSourcesDialog = true },
                     modifier = Modifier.focusRequester(danmakuSourcesFocusRequester),
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // —— AI 去广告优选 ——
+                SectionLabel("AI 去广告优选")
+                SettingRow(
+                    label = "源纯净度优选",
+                    value = if (purityCheckEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !purityCheckEnabled
+                        purityCheckEnabled = next
+                        coroutineScope.launch { AppDataService.savePurityCheckEnabled(next) }
+                    },
+                )
+                SettingRow(
+                    label = "自动跳过中插广告",
+                    value = if (autoSkipAdEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !autoSkipAdEnabled
+                        autoSkipAdEnabled = next
+                        coroutineScope.launch { AppDataService.saveAutoSkipAdEnabled(next) }
+                    },
+                )
+                SettingRow(
+                    label = "端侧黑边水印检测",
+                    value = if (frameWatermarkCheckEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !frameWatermarkCheckEnabled
+                        frameWatermarkCheckEnabled = next
+                        coroutineScope.launch { AppDataService.saveFrameWatermarkCheckEnabled(next) }
+                    },
+                )
+                SettingRow(
+                    label = "AI 视觉 API 地址",
+                    value = aiVisionBaseUrl.ifEmpty { "未设置" },
+                    onClick = { showAiVisionBaseUrlDialog = true },
+                    modifier = Modifier.focusRequester(aiVisionBaseUrlFocusRequester),
+                )
+                SettingRow(
+                    label = "AI 视觉 API Key",
+                    value = if (aiVisionApiKey.isEmpty()) "未设置" else "已设置",
+                    onClick = { showAiVisionApiKeyDialog = true },
+                    modifier = Modifier.focusRequester(aiVisionApiKeyFocusRequester),
+                )
+                SettingRow(
+                    label = "AI 视觉模型",
+                    value = aiVisionModel.ifEmpty { "自动" },
+                    showDivider = false,
+                    onClick = { showAiVisionModelDialog = true },
+                    modifier = Modifier.focusRequester(aiVisionModelFocusRequester),
                 )
 
                 Spacer(modifier = Modifier.height(18.dp))
@@ -641,6 +706,72 @@ fun SettingsTab(
                 onClose()
             },
             onDismiss = onClose
+        )
+    }
+
+    // AI 视觉 API 地址输入弹框
+    AnimatedSelectDialog(
+        visible = showAiVisionBaseUrlDialog,
+        onDismiss = { showAiVisionBaseUrlDialog = false },
+        onClosed = { runCatching { aiVisionBaseUrlFocusRequester.requestFocus() } },
+    ) { onClose ->
+        TextInputDialogContent(
+            title = "AI 视觉 API 地址",
+            placeholder = "https://generativelanguage.googleapis.com 或 OpenAI /v1",
+            initialValue = aiVisionBaseUrl,
+            onConfirm = { value ->
+                val clean = value.trim()
+                coroutineScope.launch {
+                    AppDataService.saveAiVisionBaseUrl(clean)
+                    aiVisionBaseUrl = clean
+                }
+                onClose()
+            },
+            onDismiss = onClose,
+        )
+    }
+
+    // AI 视觉 API Key 输入弹框
+    AnimatedSelectDialog(
+        visible = showAiVisionApiKeyDialog,
+        onDismiss = { showAiVisionApiKeyDialog = false },
+        onClosed = { runCatching { aiVisionApiKeyFocusRequester.requestFocus() } },
+    ) { onClose ->
+        TextInputDialogContent(
+            title = "AI 视觉 API Key",
+            placeholder = "请输入 API Key（留空即禁用云端 AI）",
+            initialValue = aiVisionApiKey,
+            onConfirm = { value ->
+                val clean = value.trim()
+                coroutineScope.launch {
+                    AppDataService.saveAiVisionApiKey(clean)
+                    aiVisionApiKey = clean
+                }
+                onClose()
+            },
+            onDismiss = onClose,
+        )
+    }
+
+    // AI 视觉模型输入弹框
+    AnimatedSelectDialog(
+        visible = showAiVisionModelDialog,
+        onDismiss = { showAiVisionModelDialog = false },
+        onClosed = { runCatching { aiVisionModelFocusRequester.requestFocus() } },
+    ) { onClose ->
+        TextInputDialogContent(
+            title = "AI 视觉模型",
+            placeholder = "如 gemini-decision-1 / gemini-2.5-flash / gpt-4o-mini",
+            initialValue = aiVisionModel,
+            onConfirm = { value ->
+                val clean = value.trim()
+                coroutineScope.launch {
+                    AppDataService.saveAiVisionModel(clean)
+                    aiVisionModel = clean
+                }
+                onClose()
+            },
+            onDismiss = onClose,
         )
     }
 

@@ -38,6 +38,7 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import kotlinx.coroutines.delay
+import org.moontechlab.selenetv.model.SourcePurity
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
 import org.moontechlab.selenetv.model.VideoInfo
@@ -362,6 +363,34 @@ fun VideoCard(
                             fontSize = style.episodeFontSize.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                }
+
+                // 纯净度角标（选源场景，左上角）
+                if (from == VideoCardSource.SOURCE && speed != null) {
+                    val purityLabel = org.moontechlab.selenetv.service.SpeedTestService.purityBadgeLabel(speed)
+                    if (purityLabel != null) {
+                        val badgeColor = when (speed.purity) {
+                            SourcePurity.CLEAN -> Color(0xCC2E7D32)
+                            SourcePurity.SUSPECTED_AD -> Color(0xCCF39C12)
+                            SourcePurity.HAS_AD -> Color(0xCCE74C3C)
+                            SourcePurity.UNKNOWN -> Color.Transparent
+                        }
+                        Box(
+                            modifier = Modifier
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(badgeColor)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .align(Alignment.TopStart)
+                        ) {
+                            Text(
+                                text = purityLabel,
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.W700
+                            )
+                        }
                     }
                 }
 

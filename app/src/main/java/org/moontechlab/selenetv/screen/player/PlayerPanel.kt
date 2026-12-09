@@ -73,6 +73,7 @@ import androidx.tv.material3.Text
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import org.moontechlab.selenetv.model.SearchResult
+import org.moontechlab.selenetv.model.SourcePurity
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
 import org.moontechlab.selenetv.screen.detail.HeroInfo
@@ -693,6 +694,25 @@ private fun SourceTile(
                     Spacer(modifier = Modifier.height(3.dp))
                 }
                 Text(text = name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.W700, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val purityLabel = speed?.let { SpeedTestService.purityBadgeLabel(it) }
+            if (purityLabel != null) {
+                val badgeColor = when (speed.purity) {
+                    SourcePurity.CLEAN -> Color(0xCC2E7D32)
+                    SourcePurity.SUSPECTED_AD -> Color(0xCCF39C12)
+                    SourcePurity.HAS_AD -> Color(0xCCE74C3C)
+                    SourcePurity.UNKNOWN -> Color.Transparent
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(badgeColor)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(text = purityLabel, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.W700)
+                }
             }
             if (current) {
                 Box(

@@ -154,6 +154,12 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         org.moontechlab.selenetv.service.IntroSkipService.pickActiveSegment(segments, positionMs, durationMs)
     }
 
+    val autoSkipAdEnabled = remember { org.moontechlab.selenetv.service.AppDataService.isAutoSkipAdEnabledSync() }
+    var adRanges by remember { mutableStateOf<List<org.moontechlab.selenetv.service.AdTimeRange>>(emptyList()) }
+    val skippedAdStarts = remember(currentEpisode, currentSourceKey) { mutableSetOf<Long>() }
+    var adSkipBannerText by remember { mutableStateOf<String?>(null) }
+    var adSkipBannerTick by remember { mutableIntStateOf(0) }
+
     // 弹幕（Phase 2：多源聚合，形态 C）。开关由设置项 danmakuEnabled 控制。
     // 进页/切集只并发跑 search 得命中源（danmakuMatches），弹幕正文按选中源（selectedDanmakuKey）按需拉取，
     // 已拉取的按 key 存内存（danmakuCommentsByKey，每集重建），切源零延迟。
@@ -331,6 +337,34 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 org.moontechlab.selenetv.service.DoubanCacheService.getInstance(context),
             )
         }.getOrDefault(emptyList())
+    }
+    // 每集探测中插广告区间（best-effort，失败空列表）
+    LaunchedEffect(currentEpisode, currentSourceKey, autoSkipAdEnabled) {
+        adRanges = emptyList()
+        if (!autoSkipAdEnabled) return@LaunchedEffect
+        val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
+        val raw = src?.episodes?.getOrNull(currentEpisode) ?: return@LaunchedEffect
+        val proxy = org.moontechlab.selenetv.service.AppDataService.getM3u8ProxyUrl()
+        val playUrl = PlayProgress.buildPlayUrl(raw, proxy)
+        adRanges = runCatching {
+            org.moontechlab.selenetv.service.AdSkipService.detectAdRanges(playUrl)
+        }.getOrDefault(emptyList())
+    }
+    // 播放中命中已确认的中插广告区间时自动跳过，并记住已跳段起点防死循环
+    LaunchedEffect(positionMs, durationMs, isPlaying, controller.hasStarted, adRanges, autoSkipAdEnabled) {
+        if (!autoSkipAdEnabled || !controller.hasStarted || !isPlaying || adRanges.isEmpty()) {
+            return@LaunchedEffect
+        }
+        val hit = org.moontechlab.selenetv.service.AdSkipService.pickAdRangeToSkip(
+            ranges = adRanges,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            skippedStartTimesMs = skippedAdStarts,
+        ) ?: return@LaunchedEffect
+        skippedAdStarts.add(hit.startMs)
+        controller.seekTo(org.moontechlab.selenetv.service.AdSkipService.computeSkipTargetMs(hit, durationMs))
+        adSkipBannerText = org.moontechlab.selenetv.service.AdSkipService.formatSkipMessage(hit, positionMs)
+        adSkipBannerTick++
     }
     // 加载某源「当前播放进度附近」尚未加载的分块（当前块 + 下一块），增量并入累积列表（去重）。
     suspend fun loadNearChunks(key: String) {
@@ -605,6 +639,16 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             skipAlphaAnim.animateTo(if (activeSegment != null) 1f else 0f, tween(if (activeSegment != null) 220 else 200))
         }
     }
+    val adSkipBannerAlpha = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(adSkipBannerTick) {
+        if (adSkipBannerTick == 0) return@LaunchedEffect
+        kotlinx.coroutines.withContext(fixedMotionScale) {
+            adSkipBannerAlpha.animateTo(1f, tween(180))
+            kotlinx.coroutines.delay(2800)
+            adSkipBannerAlpha.animateTo(0f, tween(260))
+        }
+        adSkipBannerText = null
+    }
 
     Box(
         modifier = modifier
@@ -707,6 +751,17 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             ) {
                 Text(text = "此源播放失败，请尝试换源", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.W600)
+            }
+        } else {
+            val bannerText = adSkipBannerText
+            if (bannerText != null && adSkipBannerAlpha.value > 0.001f) {
+                AdSkipBanner(
+                    text = bannerText,
+                    alpha = adSkipBannerAlpha.value,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 40.dp),
+                )
             }
         }
 
@@ -884,6 +939,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         positionMs = positionMs,
                         durationMs = durationMs,
                         controlsVisible = controlsVisible,
+                        adRanges = adRanges,
                         onSeek = { controller.seekTo(it); wake() },
                         onToggle = { togglePlay() },
                         onWake = { wake() },
@@ -1070,6 +1126,28 @@ internal fun BackExitHint(visible: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
+/** 自动跳过中插广告时的顶部轻提示条（自绘胶囊，不抢焦点、不唤起控制条）。 */
+@Composable
+private fun AdSkipBanner(text: String, alpha: Float, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .graphicsLayer { this.alpha = alpha }
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xE6000000))
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF4CAF50)),
+        )
+        Text(text = text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.W600)
+    }
+}
+
 // ───────────────────────────── 舞台占位 ─────────────────────────────
 
 // ───────────────────────────── 中央播放/暂停闪现 ─────────────────────────────
@@ -1109,6 +1187,7 @@ private fun PlayerScrubber(
     positionMs: Long,
     durationMs: Long,
     controlsVisible: Boolean,
+    adRanges: List<org.moontechlab.selenetv.service.AdTimeRange> = emptyList(),
     onSeek: (Long) -> Unit,
     onToggle: () -> Unit,
     onWake: () -> Unit,
@@ -1157,6 +1236,24 @@ private fun PlayerScrubber(
         val w = maxWidth
         Box(modifier = Modifier.fillMaxWidth().height(trackH).align(Alignment.Center).clip(CircleShape).background(Color.White.copy(alpha = 0.25f)))
         Box(modifier = Modifier.width(w * fraction).height(trackH).align(Alignment.CenterStart).clip(CircleShape).background(Color.White))
+        if (durationMs > 0L && adRanges.isNotEmpty()) {
+            for (range in adRanges) {
+                val startFrac = (range.startMs.toFloat() / durationMs).coerceIn(0f, 1f)
+                val endFrac = (range.endMs.toFloat() / durationMs).coerceIn(startFrac, 1f)
+                if (endFrac > startFrac) {
+                    val segW = (w * (endFrac - startFrac)).coerceAtLeast(2.dp).coerceAtMost(w * (1f - startFrac))
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = w * startFrac)
+                            .width(segW)
+                            .height(trackH)
+                            .clip(CircleShape)
+                            .background(Color(0xCCFFA726)),
+                    )
+                }
+            }
+        }
         if (glow > 0f) {
             Box(modifier = Modifier.align(Alignment.CenterStart).offset(x = w * fraction - 14.dp).size(28.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f * glow)))
         }
