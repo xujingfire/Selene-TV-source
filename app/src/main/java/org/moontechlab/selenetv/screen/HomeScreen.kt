@@ -290,9 +290,6 @@ fun HomeScreen(navController: androidx.navigation.NavController) {
                     SettingsTab(
                         focusRequester = settingsFocusRequester,
                         scrollState = scrollState,
-                        onShowLoginScreen = {
-                            navController.navigate(LoginRoute)
-                        }
                     )
                 }
             }

@@ -9,6 +9,9 @@ import org.moontechlab.selenetv.model.FavoriteItem
 import org.moontechlab.selenetv.model.LiveSource
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResource
+import org.moontechlab.selenetv.model.SubscriptionItem
+import org.moontechlab.selenetv.service.SubscriptionService
+import java.util.UUID
 
 /**
  * 本地模式存储：SharedPreferences `selene_tv_local`。
@@ -23,6 +26,7 @@ object LocalStore {
     private const val PREFS_NAME = "selene_tv_local"
 
     private const val KEY_SUBSCRIPTION_URL = "subscription_url"
+    private const val KEY_SUBSCRIPTIONS = "subscriptions"
     private const val KEY_SEARCH_SOURCES = "search_sources"
     private const val KEY_LIVE_SOURCES = "live_sources"
     private const val KEY_PLAY_RECORDS = "play_records"
@@ -51,6 +55,42 @@ object LocalStore {
     fun getSubscriptionUrl(): String? = prefs.getString(KEY_SUBSCRIPTION_URL, null)
     fun saveSubscriptionUrl(url: String) {
         prefs.edit().putString(KEY_SUBSCRIPTION_URL, url).apply()
+    }
+
+    // ==================== 多订阅列表 ====================
+
+    fun getSubscriptions(): List<SubscriptionItem> {
+        if (prefs.contains(KEY_SUBSCRIPTIONS)) {
+            val s = prefs.getString(KEY_SUBSCRIPTIONS, null) ?: return emptyList()
+            return safeDecode("订阅列表", emptyList()) { json.decodeFromString<List<SubscriptionItem>>(s) }
+        }
+        val legacyUrl = prefs.getString(KEY_SUBSCRIPTION_URL, null)?.trim()
+        if (legacyUrl.isNullOrEmpty()) return emptyList()
+        val migrated = listOf(
+            SubscriptionItem(
+                id = UUID.randomUUID().toString(),
+                name = SubscriptionService.deriveSubscriptionName(legacyUrl),
+                url = legacyUrl,
+                enabled = true,
+                searchResources = getSearchSources(),
+                liveSources = getLiveSources(),
+                updatedAt = System.currentTimeMillis(),
+            )
+        )
+        prefs.edit().putString(KEY_SUBSCRIPTIONS, json.encodeToString(migrated)).apply()
+        return migrated
+    }
+
+    /**
+     * 原子写入订阅列表与合并后的可用源（不触碰收藏、播放记录与搜索历史）。
+     */
+    fun saveSubscriptions(subscriptions: List<SubscriptionItem>) {
+        val merged = SubscriptionService.mergeEnabledSources(subscriptions)
+        prefs.edit()
+            .putString(KEY_SUBSCRIPTIONS, json.encodeToString(subscriptions))
+            .putString(KEY_SEARCH_SOURCES, json.encodeToString(merged.searchResources))
+            .putString(KEY_LIVE_SOURCES, json.encodeToString(merged.liveSources))
+            .apply()
     }
 
     // ==================== 搜索源 ====================
@@ -137,6 +177,7 @@ object LocalStore {
     fun clearAll() {
         prefs.edit()
             .remove(KEY_SUBSCRIPTION_URL)
+            .remove(KEY_SUBSCRIPTIONS)
             .remove(KEY_SEARCH_SOURCES)
             .remove(KEY_LIVE_SOURCES)
             .remove(KEY_PLAY_RECORDS)

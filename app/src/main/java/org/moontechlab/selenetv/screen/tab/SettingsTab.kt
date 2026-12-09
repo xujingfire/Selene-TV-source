@@ -44,6 +44,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.moontechlab.selenetv.data.local.LocalStore
+import org.moontechlab.selenetv.model.SubscriptionItem
+import org.moontechlab.selenetv.screen.SubscriptionManagerDialog
 import org.moontechlab.selenetv.server.RemoteControlServer
 import org.moontechlab.selenetv.service.AppDataService
 import org.moontechlab.selenetv.service.DoubanCacheService
@@ -63,12 +65,8 @@ private val TextDefault = Color.White
 private val TextFocused = Color(0xFF0A0A0A) // 聚焦时深色
 private val TextGray = Color(0xFF888888)   // 值文字灰色
 
-private val RoleBadgeAdmin = Color(0xFFFFD700) // 管理 - 黄色
-private val RoleBadgeOwner = Color(0xFF9B59B6) // 站长 - 紫色
-private val RoleBadgeUser = Color(0xFF2ECC71)  // 用户 - 绿色
-
 private val CacheButtonBgFocused = Color(0xFFF39C12) // 缓存行聚焦填充：实色橙黄
-private val LogoutButtonBgFocused = Color(0xFFE74C3C) // 退出登录聚焦填充：实色红
+private val LogoutButtonBgFocused = Color(0xFFE74C3C) // 危险操作聚焦填充：实色红
 
 /**
  * 获取设备所有 IPv4 地址（除回环 IP）
@@ -102,7 +100,6 @@ private fun getPreferredIpAddress(): String? {
 fun SettingsTab(
     focusRequester: FocusRequester = remember { FocusRequester() },
     scrollState: ScrollState = rememberScrollState(),
-    onShowLoginScreen: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -110,12 +107,6 @@ fun SettingsTab(
 
     // 右侧设置列的滚动状态：内容超出视口时由 bringIntoView 跟随焦点自动滚动
     val rightScrollState = rememberScrollState()
-
-    // 用户状态
-    var hasLogin by remember { mutableStateOf(false) }
-    var username by remember { mutableStateOf("") }
-    var userRole by remember { mutableStateOf("user") }
-    var serverUrl by remember { mutableStateOf("") }
 
     // 设置项状态
     var doubanDataSource by remember { mutableStateOf("") }
@@ -126,7 +117,6 @@ fun SettingsTab(
     var m3u8ProxyUrl by remember { mutableStateOf("") }
     var playerType by remember { mutableStateOf("") }
     var decodeMode by remember { mutableStateOf("") }
-    var searchOrigin by remember { mutableStateOf("") }
     val mpvSupported = android.os.Build.VERSION.SDK_INT >= org.moontechlab.selenetv.screen.player.MPV_MIN_SDK
 
     // IP 选择相关状态
@@ -142,24 +132,12 @@ fun SettingsTab(
     var showBangumiImageSourceDialog by remember { mutableStateOf(false) }
     var showPlayerTypeDialog by remember { mutableStateOf(false) }
     var showDecodeModeDialog by remember { mutableStateOf(false) }
-    var showSearchOriginDialog by remember { mutableStateOf(false) }
-
-    // 退出登录两步弹框（均由「登录实例」项触发）：
-    // A 登录实例弹框（含单个退出登录按钮）→ B 二次确认弹框（取消 / 确认）
-    var showLogoutDialog by remember { mutableStateOf(false) }
-    var showLogoutConfirmDialog by remember { mutableStateOf(false) }
-    // A→B 过渡标记：A 关闭后才开 B，期间不回收焦点
-    var logoutChainToConfirm by remember { mutableStateOf(false) }
-    // B 已确认登出标记：确认后已跳转登录页，B 关闭时不回收设置焦点
-    var logoutConfirmed by remember { mutableStateOf(false) }
 
     // 各设置项的 FocusRequester
-    val loginInstanceFocusRequester = remember { FocusRequester() }
     val ipSettingFocusRequester = remember { FocusRequester() }
     val doubanDataSourceFocusRequester = remember { FocusRequester() }
     val playerTypeFocusRequester = remember { FocusRequester() }
     val decodeModeFocusRequester = remember { FocusRequester() }
-    val searchOriginFocusRequester = remember { FocusRequester() }
     val doubanImageSourceFocusRequester = remember { FocusRequester() }
     val bangumiDataSourceFocusRequester = remember { FocusRequester() }
     val bangumiImageSourceFocusRequester = remember { FocusRequester() }
@@ -186,38 +164,25 @@ fun SettingsTab(
     var checkingUpdate by remember { mutableStateOf(false) }
     val checkUpdateFocusRequester = remember { FocusRequester() }
 
-    var isLocalMode by remember { mutableStateOf(AppDataService.isLocalModeSync()) }
     // 弹幕默认模式：off（完全关闭）/ manual（默认不开启）/ auto（默认开启）。点按循环。
     var danmakuMode by remember { mutableStateOf(AppDataService.getDanmakuModeSync()) }
     // 弹幕源启用集合（多选）
     var enabledDanmakuSources by remember { mutableStateOf(AppDataService.getEnabledDanmakuSourcesSync()) }
     var showDanmakuSourcesDialog by remember { mutableStateOf(false) }
     val danmakuSourcesFocusRequester = remember { FocusRequester() }
-    var subscriptionUrl by remember { mutableStateOf("") }
 
-    // 本地模式分区相关弹框状态
-    var showSubscriptionUrlDialog by remember { mutableStateOf(false) }
-    var showExitLocalModeDialog by remember { mutableStateOf(false) }
-    var showExitLocalModeConfirmDialog by remember { mutableStateOf(false) }
+    // 订阅管理状态与焦点
+    var subscriptions by remember { mutableStateOf<List<SubscriptionItem>>(emptyList()) }
+    var showSubscriptionManagerDialog by remember { mutableStateOf(false) }
     var isRefreshingSubscription by remember { mutableStateOf(false) }
-    var exitLocalModeChainToConfirm by remember { mutableStateOf(false) }
-    var exitLocalModeConfirmed by remember { mutableStateOf(false) }
-
-    // 本地模式分区的 FocusRequester
-    val subscriptionUrlFocusRequester = remember { FocusRequester() }
+    val subscriptionManagerFocusRequester = remember { FocusRequester() }
     val refreshSubscriptionFocusRequester = remember { FocusRequester() }
-    val exitLocalModeFocusRequester = remember { FocusRequester() }
 
     // 不在组合时自动抢焦点：与其他 Tab 一致，切到设置后焦点应停留在顶部 TabSwitcher，
     // 由 TabSwitcher.onNavigateDown → settingsFocusRequester 在按「下」键时再进入内容。
 
     // 加载数据
     LaunchedEffect(Unit) {
-        hasLogin = AppDataService.isLoggedIn()
-        username = AppDataService.getUsername() ?: ""
-        serverUrl = AppDataService.getServerUrl() ?: ""
-        val cookies = AppDataService.getCookies()
-        userRole = AppDataService.parseRoleFromCookies(cookies)
         doubanDataSource = AppDataService.getDoubanDataSourceDisplayName()
         doubanImageSource = AppDataService.getDoubanImageSourceDisplayName()
         bangumiDataSource = AppDataService.getBangumiDataSourceDisplayName()
@@ -226,16 +191,22 @@ fun SettingsTab(
         m3u8ProxyUrl = AppDataService.getM3u8ProxyUrl()
         playerType = AppDataService.getPlayerTypeDisplayName()
         decodeMode = AppDataService.getDecodeModeDisplayName()
-        searchOrigin = AppDataService.getSearchOriginDisplayName()
         // 加载可用 IP 列表（网络接口枚举可能阻塞，放到 IO 线程）
         val ips = withContext(Dispatchers.IO) { getAllIpAddresses() }
         availableIps = ips
         if (selectedIp.isEmpty()) {
             selectedIp = ips.find { it.startsWith("192.168.") } ?: ips.firstOrNull() ?: ""
         }
-        isLocalMode = AppDataService.isLocalMode()
-        if (isLocalMode) {
-            subscriptionUrl = LocalStore.getSubscriptionUrl().orEmpty()
+        subscriptions = withContext(Dispatchers.IO) { LocalStore.getSubscriptions() }
+    }
+
+    val subscriptionSummary = remember(subscriptions) {
+        if (subscriptions.isEmpty()) {
+            "未添加"
+        } else {
+            val enabledCount = subscriptions.count { it.enabled }
+            val merged = SubscriptionService.mergeEnabledSources(subscriptions)
+            "已启用 $enabledCount/${subscriptions.size} · ${merged.searchResources.size} 影视 / ${merged.liveSources.size} 直播"
         }
     }
 
@@ -275,66 +246,41 @@ fun SettingsTab(
                 // 顶部留白，与左侧二维码标题对齐
                 Spacer(modifier = Modifier.height(48.dp))
 
-                // 用户头部（已登录时显示）
-                if (hasLogin && !isLocalMode) {
-                    CompactUserHeader(username = username, role = userRole)
-                    Spacer(modifier = Modifier.height(20.dp))
-                }
-
-                // —— 账户 / 本地模式 ——
-                if (isLocalMode) {
-                    SectionLabel("本地模式")
-                    SettingRow(
-                        label = "订阅链接",
-                        value = subscriptionUrl.ifEmpty { "未设置" },
-                        onClick = { showSubscriptionUrlDialog = true },
-                        modifier = Modifier
-                            .focusRequester(subscriptionUrlFocusRequester)
-                            .focusRequester(focusRequester),
-                    )
-                    SettingRow(
-                        label = if (isRefreshingSubscription) "刷新中..." else "立即刷新订阅",
-                        onClick = {
-                            if (!isRefreshingSubscription) {
-                                isRefreshingSubscription = true
-                                coroutineScope.launch {
-                                    val ok = SubscriptionService.refreshAndPersist()
-                                    isRefreshingSubscription = false
-                                    org.moontechlab.selenetv.ui.MoonToast.show(
-                                        if (ok) "订阅已刷新" else "订阅刷新失败"
-                                    )
-                                }
+                // —— 订阅 ——
+                SectionLabel("订阅")
+                SettingRow(
+                    label = "订阅管理",
+                    value = subscriptionSummary,
+                    onClick = { showSubscriptionManagerDialog = true },
+                    modifier = Modifier
+                        .focusRequester(subscriptionManagerFocusRequester)
+                        .focusRequester(focusRequester),
+                )
+                SettingRow(
+                    label = if (isRefreshingSubscription) "刷新中..." else "刷新全部订阅",
+                    showDivider = false,
+                    onClick = {
+                        if (isRefreshingSubscription) return@SettingRow
+                        if (subscriptions.none { it.enabled }) {
+                            org.moontechlab.selenetv.ui.MoonToast.show("暂无已启用的订阅，请先在订阅管理中添加")
+                            return@SettingRow
+                        }
+                        isRefreshingSubscription = true
+                        coroutineScope.launch {
+                            val summary = SubscriptionService.refreshAllEnabled()
+                            subscriptions = withContext(Dispatchers.IO) { LocalStore.getSubscriptions() }
+                            isRefreshingSubscription = false
+                            val msg = when {
+                                summary.total == 0 -> "暂无已启用的订阅"
+                                summary.failed == 0 -> "已刷新 ${summary.succeeded} 个订阅"
+                                summary.succeeded == 0 -> "订阅刷新失败"
+                                else -> "刷新完成：成功 ${summary.succeeded}，失败 ${summary.failed}"
                             }
-                        },
-                        modifier = Modifier.focusRequester(refreshSubscriptionFocusRequester),
-                    )
-                    SettingRow(
-                        label = "退出本地模式",
-                        accent = RowAccent.Red,
-                        showDivider = false,
-                        onClick = { showExitLocalModeDialog = true },
-                        modifier = Modifier.focusRequester(exitLocalModeFocusRequester),
-                    )
-                } else if (hasLogin) {
-                    SectionLabel("账户")
-                    SettingRow(
-                        label = "登录实例",
-                        value = serverUrl.ifEmpty { "未设置" },
-                        showDivider = false,
-                        onClick = { showLogoutDialog = true },
-                        modifier = Modifier
-                            .focusRequester(loginInstanceFocusRequester)
-                            .focusRequester(focusRequester),
-                    )
-                } else {
-                    SectionLabel("账户")
-                    SettingRow(
-                        label = "登录",
-                        showDivider = false,
-                        onClick = { onShowLoginScreen() },
-                        modifier = Modifier.focusRequester(focusRequester),
-                    )
-                }
+                            org.moontechlab.selenetv.ui.MoonToast.show(msg)
+                        }
+                    },
+                    modifier = Modifier.focusRequester(refreshSubscriptionFocusRequester),
+                )
 
                 Spacer(modifier = Modifier.height(18.dp))
 
@@ -390,20 +336,6 @@ fun SettingsTab(
                     onClick = { showM3u8ProxyDialog = true },
                     modifier = Modifier.focusRequester(m3u8ProxyFocusRequester)
                 )
-
-                if (!isLocalMode) {
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    // —— 搜索 ——
-                    SectionLabel("搜索")
-                    SettingRow(
-                        label = "搜索发起方",
-                        value = searchOrigin.ifEmpty { AppDataService.SearchOrigin.TV_DIRECT.displayName },
-                        showDivider = false,
-                        onClick = { showSearchOriginDialog = true },
-                        modifier = Modifier.focusRequester(searchOriginFocusRequester),
-                    )
-                }
 
                 Spacer(modifier = Modifier.height(18.dp))
 
@@ -549,9 +481,9 @@ fun SettingsTab(
     ) { onClose ->
         SourceSelectDialogContent(
             title = "选择豆瓣图片源",
-            // 本地模式无服务端，过滤掉「服务器代理」选项
+            // 纯单机版无服务端，固定过滤掉「服务器代理」选项
             options = AppDataService.DoubanImageSource.entries
-                .filter { !isLocalMode || it != AppDataService.DoubanImageSource.SERVER_PROXY }
+                .filter { it != AppDataService.DoubanImageSource.SERVER_PROXY }
                 .map { it.displayName },
             currentValue = doubanImageSource,
             onSelected = { displayName ->
@@ -595,7 +527,7 @@ fun SettingsTab(
         SourceSelectDialogContent(
             title = "选择 Bangumi 图片源",
             options = AppDataService.BangumiImageSource.entries
-                .filter { !isLocalMode || it != AppDataService.BangumiImageSource.SERVER_PROXY }
+                .filter { it != AppDataService.BangumiImageSource.SERVER_PROXY }
                 .map { it.displayName },
             currentValue = bangumiImageSource,
             onSelected = { displayName ->
@@ -667,27 +599,6 @@ fun SettingsTab(
                     .apply { if (on) add(key) else remove(key) }
                 coroutineScope.launch { AppDataService.setDanmakuSourceEnabled(key, on) }
             },
-        )
-    }
-
-    // 搜索发起方选择弹框
-    AnimatedSelectDialog(
-        visible = showSearchOriginDialog,
-        onDismiss = { showSearchOriginDialog = false },
-        onClosed = { searchOriginFocusRequester.requestFocus() }
-    ) { onClose ->
-        SourceSelectDialogContent(
-            title = "选择搜索发起方",
-            options = AppDataService.SearchOrigin.entries.map { it.displayName },
-            currentValue = searchOrigin,
-            onSelected = { displayName ->
-                coroutineScope.launch {
-                    AppDataService.saveSearchOrigin(displayName)
-                    searchOrigin = displayName
-                }
-                onClose()
-            },
-            onDismiss = onClose
         )
     }
 
@@ -802,168 +713,13 @@ fun SettingsTab(
         )
     }
 
-    // 退出登录弹框 A（由「登录实例」项触发，仅含一个退出登录按钮）
-    // 焦点处理参考 TMDB 弹框：关闭后把焦点交还触发项；点退出登录则进入二次确认弹框 B，
-    // 此时不回收焦点，待 A 关闭动画结束再开 B，保证两个独立 Dialog 窗口的焦点顺序交接。
-    AnimatedSelectDialog(
-        visible = showLogoutDialog,
-        onDismiss = { showLogoutDialog = false },
-        onClosed = {
-            if (logoutChainToConfirm) {
-                logoutChainToConfirm = false
-                showLogoutConfirmDialog = true
-            } else {
-                try { loginInstanceFocusRequester.requestFocus() } catch (_: Exception) {}
-            }
-        }
-    ) { onClose ->
-        LogoutDialogContent(
-            serverUrl = serverUrl,
-            onConfirm = {
-                logoutChainToConfirm = true
-                onClose()
-            }
-        )
-    }
-
-    // 退出登录弹框 B（二次确认，取消 / 确认）
-    // 确认即清除登录态并跳转登录页，焦点交给登录页，故关闭时不回收设置焦点；
-    // 取消则把焦点交还「登录实例」项（此时尚未登出，该项仍在）。
-    AnimatedSelectDialog(
-        visible = showLogoutConfirmDialog,
-        onDismiss = { showLogoutConfirmDialog = false },
-        onClosed = {
-            if (logoutConfirmed) {
-                logoutConfirmed = false
-            } else {
-                try { loginInstanceFocusRequester.requestFocus() } catch (_: Exception) {}
-            }
-        }
-    ) { onClose ->
-        ConfirmDialogContent(
-            title = "退出登录",
-            message = "确定要退出登录吗？",
-            confirmText = "确认",
-            confirmDestructive = true,
-            focusConfirm = false,
-            onConfirm = {
-                logoutConfirmed = true
-                hasLogin = false
-                userRole = "user"
-                coroutineScope.launch { AppDataService.clearPasswordAndCookies() }
-                // 登出后回到登录页
-                onShowLoginScreen()
-                onClose()
-            },
-            onDismiss = onClose
-        )
-    }
-
-    // 订阅链接重填弹框
-    AnimatedSelectDialog(
-        visible = showSubscriptionUrlDialog,
-        onDismiss = { showSubscriptionUrlDialog = false },
-        onClosed = { try { subscriptionUrlFocusRequester.requestFocus() } catch (_: Exception) {} },
-    ) { onClose ->
-        TextInputDialogContent(
-            title = "订阅链接",
-            placeholder = "请输入订阅链接",
-            initialValue = subscriptionUrl,
-            onConfirm = { newUrl ->
-                val trimmed = newUrl.trim()
-                if (trimmed.isEmpty()) {
-                    org.moontechlab.selenetv.ui.MoonToast.show("请输入订阅链接")
-                    return@TextInputDialogContent
-                }
-                onClose()
-                coroutineScope.launch {
-                    val parsed = try {
-                        withContext(Dispatchers.IO) { SubscriptionService.fetchAndParse(trimmed) }
-                    } catch (e: SubscriptionService.SubscriptionException) {
-                        org.moontechlab.selenetv.ui.MoonToast.show(e.message ?: "订阅校验失败")
-                        return@launch
-                    } catch (e: Exception) {
-                        org.moontechlab.selenetv.ui.MoonToast.show("订阅校验失败：网络异常: ${e.message}")
-                        return@launch
-                    }
-                    val existing = withContext(Dispatchers.IO) { LocalStore.getSubscriptionUrl() }
-                    val shouldClearAll = !existing.isNullOrBlank() && existing != trimmed
-                    withContext(Dispatchers.IO) {
-                        if (shouldClearAll) LocalStore.clearAll()
-                        LocalStore.saveSubscriptionUrl(trimmed)
-                        LocalStore.saveSubscriptionSources(parsed.searchResources, parsed.liveSources)
-                        org.moontechlab.selenetv.service.LiveService.clearAllCache()
-                    }
-                    subscriptionUrl = trimmed
-                    org.moontechlab.selenetv.ui.MoonToast.show(
-                        if (shouldClearAll) "已切换订阅并清空旧数据" else "订阅已更新"
-                    )
-                }
-            },
-            onDismiss = onClose,
-        )
-    }
-
-    // 退出本地模式弹框 A（按钮触发二次确认）
-    AnimatedSelectDialog(
-        visible = showExitLocalModeDialog,
-        onDismiss = { showExitLocalModeDialog = false },
-        onClosed = {
-            if (exitLocalModeChainToConfirm) {
-                exitLocalModeChainToConfirm = false
-                showExitLocalModeConfirmDialog = true
-            } else {
-                try { exitLocalModeFocusRequester.requestFocus() } catch (_: Exception) {}
-            }
-        },
-    ) { onClose ->
-        LogoutDialogContent(
-            serverUrl = subscriptionUrl,
-            title = "本地模式订阅",
-            confirmText = "退出本地模式",
-            onConfirm = {
-                exitLocalModeChainToConfirm = true
-                onClose()
-            },
-        )
-    }
-
-    // 退出本地模式二次确认弹框
-    AnimatedSelectDialog(
-        visible = showExitLocalModeConfirmDialog,
-        onDismiss = { showExitLocalModeConfirmDialog = false },
-        onClosed = {
-            if (exitLocalModeConfirmed) {
-                exitLocalModeConfirmed = false
-            } else {
-                try { exitLocalModeFocusRequester.requestFocus() } catch (_: Exception) {}
-            }
-        },
-    ) { onClose ->
-        ConfirmDialogContent(
-            title = "退出本地模式",
-            message = "退出后将清空本地订阅、收藏与播放记录。确定继续？",
-            confirmText = "确认",
-            confirmDestructive = true,
-            focusConfirm = false,
-            onConfirm = {
-                exitLocalModeConfirmed = true
-                isLocalMode = false
-                subscriptionUrl = ""
-                coroutineScope.launch {
-                    withContext(Dispatchers.IO) {
-                        LocalStore.clearAll()
-                        AppDataService.saveIsLocalMode(false)
-                        org.moontechlab.selenetv.service.LiveService.clearAllCache()
-                    }
-                    // 必须等 IO 落盘完成再导航：否则 SettingsTab 离开 composition 时 rememberCoroutineScope 取消正在进行的写入
-                    onShowLoginScreen()
-                    onClose()
-                }
-            },
-            onDismiss = onClose,
-        )
-    }
+    // 订阅管理弹框
+    SubscriptionManagerDialog(
+        visible = showSubscriptionManagerDialog,
+        onDismiss = { showSubscriptionManagerDialog = false },
+        onClosed = { runCatching { subscriptionManagerFocusRequester.requestFocus() } },
+        onSubscriptionsChanged = { subscriptions = it },
+    )
 
     // 手动检查更新弹框
     manualUpdateInfo?.let { info ->
@@ -1262,64 +1018,7 @@ private fun TextInputDialogContent(
 
 
 /**
- * 退出登录确认弹框内容
- * 展示登录实例地址 + 单个红色「退出登录」按钮（无取消按钮，BACK 即关闭）。
- * 焦点处理参考 TMDB 弹框：弹出后延迟聚焦到按钮，避免独立 Dialog 窗口下的焦点丢失。
- */
-@Composable
-private fun LogoutDialogContent(
-    serverUrl: String,
-    onConfirm: () -> Unit,
-    title: String = "登录实例",
-    confirmText: String = "退出登录",
-) {
-    val confirmButtonFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        delay(100)
-        confirmButtonFocusRequester.requestFocus()
-    }
-
-    Column(
-        modifier = Modifier
-            .width(400.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF1A1A1A))
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = title,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = TextDefault
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Text(
-            text = serverUrl.ifEmpty { "未设置" },
-            fontSize = 14.sp,
-            color = TextGray,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        DialogButton(
-            text = confirmText,
-            onClick = onConfirm,
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(confirmButtonFocusRequester),
-            isDestructive = true
-        )
-    }
-}
-
-/**
- * 源选择项
+ * 分组标题：安静的灰色小字标，作为 tvOS 风格分组的分隔。
  */
 @Composable
 private fun SourceSelectItem(
@@ -1567,43 +1266,6 @@ private fun VersionColophon(
 }
 
 /**
- * 用户头部（居中）
- * 「当前用户」标签 + 用户名 + 角色徽章，整体水平居中于右侧栏。
- */
-@Composable
-private fun CompactUserHeader(
-    username: String,
-    role: String
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = "当前用户",
-            fontSize = 12.sp,
-            color = TextGray
-        )
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = username,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextDefault
-            )
-
-            RoleBadge(role = role)
-        }
-    }
-}
-
-/**
  * 分组标题：安静的灰色小字标，作为 tvOS 风格分组的分隔。
  */
 @Composable
@@ -1616,32 +1278,6 @@ private fun SectionLabel(text: String) {
         color = TextGray.copy(alpha = 0.9f),
         modifier = Modifier.padding(start = 16.dp, bottom = 6.dp)
     )
-}
-
-/**
- * 角色徽章
- */
-@Composable
-private fun RoleBadge(role: String) {
-    val (badgeColor, badgeText) = when (role) {
-        "owner" -> RoleBadgeOwner to "站长"
-        "admin" -> RoleBadgeAdmin to "管理"
-        else -> RoleBadgeUser to "用户"
-    }
-
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(badgeColor)
-            .padding(horizontal = 10.dp, vertical = 3.dp)
-    ) {
-        Text(
-            text = badgeText,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = Color.White
-        )
-    }
 }
 
 /**

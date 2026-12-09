@@ -119,7 +119,7 @@ object SearchService {
             val resources = allResources.filter { !it.disabled }
 
             if (resources.isEmpty()) {
-                _eventFlow.emit(SearchEvent.Error("没有可用的搜索资源"))
+                _eventFlow.emit(SearchEvent.Error("暂无可用搜索源，请前往「设置 → 订阅管理」添加订阅链接"))
                 _isSearching = false
                 return@coroutineScope
             }

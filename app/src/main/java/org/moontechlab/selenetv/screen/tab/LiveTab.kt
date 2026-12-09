@@ -195,7 +195,7 @@ fun LiveTab(
                     LiveService.getLiveSources(forceRefresh)
                 }
                 if (sources.isEmpty()) {
-                    errorMessage = "暂无直播源"
+                    errorMessage = "暂无直播源，请前往「设置 → 订阅管理」添加订阅链接"
                     isLoading = false
                     return@launch
                 }

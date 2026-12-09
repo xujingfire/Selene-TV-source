@@ -46,11 +46,16 @@ class SeleneApplication : Application(), ImageLoaderFactory {
         // 启动遥控器 Web 服务器
         startRemoteControlServer()
 
-        // 本地模式启动后台刷新订阅：不阻塞 onCreate，失败仅 toast
-        if (AppDataService.isLocalModeSync()) {
-            applicationScope.launch {
-                val ok = SubscriptionService.refreshAndPersist()
-                if (!ok) withContext(Dispatchers.Main) { MoonToast.show("订阅刷新失败") }
+        // 启动后台刷新已启用订阅：不阻塞 onCreate；未添加订阅时静默跳过
+        applicationScope.launch {
+            val summary = SubscriptionService.refreshAllEnabled()
+            if (summary.total > 0 && summary.failed > 0) {
+                val msg = if (summary.succeeded == 0) {
+                    "订阅刷新失败"
+                } else {
+                    "部分订阅刷新失败（成功 ${summary.succeeded}/${summary.total}）"
+                }
+                withContext(Dispatchers.Main) { MoonToast.show(msg) }
             }
         }
     }

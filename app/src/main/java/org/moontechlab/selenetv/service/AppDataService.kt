@@ -50,9 +50,9 @@ object AppDataService {
     // 当前会话的 token（每次启动重新生成）
     private var sessionToken: String = ""
 
-    // 本地模式缓存（同步读，零阻塞）
+    // 本地模式缓存：纯单机版恒为 true
     @Volatile
-    private var isLocalModeCache: Boolean = false
+    private var isLocalModeCache: Boolean = true
 
     // 弹幕显示区域缓存（third/half/full；同步读，供播放页初始化用）。决定弹幕层占屏高度。
     @Volatile
@@ -84,7 +84,7 @@ object AppDataService {
     fun init(context: Context) {
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         lowRamCache = computeLowRam(context)
-        isLocalModeCache = prefs.getBoolean(KEY_IS_LOCAL_MODE, false)
+        isLocalModeCache = true
         // 区域 off 仍保留（播放页可暂时关闭）。
         val rawArea = prefs.getString(KEY_DANMAKU_AREA, null)
             ?: if (prefs.getBoolean(KEY_DANMAKU_ENABLED, false)) "full" else "off"
@@ -277,16 +277,14 @@ object AppDataService {
      * 保存本地模式开关；同步更新内存缓存。
      */
     suspend fun saveIsLocalMode(isLocalMode: Boolean) = withContext(Dispatchers.IO) {
-        prefs.edit().putBoolean(KEY_IS_LOCAL_MODE, isLocalMode).apply()
-        isLocalModeCache = isLocalMode
+        prefs.edit().putBoolean(KEY_IS_LOCAL_MODE, true).apply()
+        isLocalModeCache = true
     }
 
-    suspend fun isLocalMode(): Boolean = withContext(Dispatchers.IO) {
-        prefs.getBoolean(KEY_IS_LOCAL_MODE, false)
-    }
+    suspend fun isLocalMode(): Boolean = true
 
-    /** 同步读，零阻塞；`init()` 时预热缓存。 */
-    fun isLocalModeSync(): Boolean = isLocalModeCache
+    /** 同步读，零阻塞；纯单机版恒为 true。 */
+    fun isLocalModeSync(): Boolean = true
 
     // ==================== 弹幕设置 ====================
 
@@ -502,9 +500,7 @@ object AppDataService {
      * 获取豆瓣图片源显示名称
      */
     suspend fun getDoubanImageSourceDisplayName(): String = withContext(Dispatchers.IO) {
-        val key = prefs.getString(KEY_DOUBAN_IMAGE_SOURCE, DoubanImageSource.DIRECT.key)
-            ?: DoubanImageSource.DIRECT.key
-        DoubanImageSource.fromKey(key).displayName
+        DoubanImageSource.fromKey(getDoubanImageSourceKeySync()).displayName
     }
 
     /**
@@ -530,9 +526,7 @@ object AppDataService {
     }
 
     suspend fun getBangumiImageSourceDisplayName(): String = withContext(Dispatchers.IO) {
-        val key = prefs.getString(KEY_BANGUMI_IMAGE_SOURCE, BangumiImageSource.DIRECT.key)
-            ?: BangumiImageSource.DIRECT.key
-        BangumiImageSource.fromKey(key).displayName
+        BangumiImageSource.fromKey(getBangumiImageSourceKeySync()).displayName
     }
 
 

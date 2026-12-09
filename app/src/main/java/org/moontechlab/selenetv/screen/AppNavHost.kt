@@ -16,22 +16,16 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import org.moontechlab.selenetv.service.AppDataService
 import org.moontechlab.selenetv.ui.MoonToastHost
 
 @Composable
 fun AppNavHost() {
     val navController = rememberNavController()
 
-    // 未登录时直接以登录页作为启动首屏（强制登录），已登录则进首页
-    val startDestination = remember {
-        if (AppDataService.isLoggedInSync() || AppDataService.isLocalModeSync()) HomeRoute else LoginRoute
-    }
-
     Box(modifier = Modifier.fillMaxSize()) {
     NavHost(
         navController = navController,
-        startDestination = startDestination,
+        startDestination = HomeRoute,
     ) {
         composable<HomeRoute>(
             enterTransition = {
@@ -44,18 +38,6 @@ fun AppNavHost() {
             },
         ) {
             HomeScreen(navController = navController)
-        }
-        composable<LoginRoute>(
-            enterTransition = {
-                fadeIn(animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f)) +
-                        scaleIn(initialScale = 0.8f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f))
-            },
-            exitTransition = {
-                fadeOut(animationSpec = spring(dampingRatio = 0.9f, stiffness = 500f)) +
-                        scaleOut(targetScale = 0.8f, animationSpec = spring(dampingRatio = 0.9f, stiffness = 500f))
-            },
-        ) {
-            LoginScreen(navController = navController)
         }
         // 详情页不再是独立的导航目的地，而是作为覆盖层渲染在 HomeScreen 之上
         // （见 HomeScreen 的 detailRoute overlay），以保持首页组合存活、数据与焦点不丢失。

@@ -12,12 +12,8 @@ import androidx.activity.compose.setContent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.moontechlab.selenetv.screen.AppNavHost
 import org.moontechlab.selenetv.server.RemoteControlServer
-import org.moontechlab.selenetv.service.AppDataService
-import org.moontechlab.selenetv.service.AuthHelper
 
 private const val TAG = "MainActivity"
 
@@ -50,9 +46,6 @@ class MainActivity : ComponentActivity() {
         // 白白浪费的全屏过度绘制（顶部标签栏等处实测达 4×）。运行期置空窗口背景 → 全 App 各屏 -1×。
         // 启动那一帧仍由主题里的深色 windowBackground 兜底，避免白闪。
         window.setBackgroundDrawable(null)
-
-        // 启动时自动刷新登录 cookie
-        refreshLoginCookieIfNeeded()
 
         // 设置遥控器按键回调
         RemoteControlServer.setKeyEventCallback { keyCode ->
@@ -116,54 +109,10 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) {
             RemoteControlServer.clearCallbacks()
         }
-        // 取消未随生命周期取消的协程作用域（在飞的登录刷新会持有 Activity 直到完成）
+        // 取消未随生命周期取消的协程作用域
         activityScope.cancel()
     }
 
-    /**
-     * 如果已登录，自动刷新 cookie
-     */
-    private fun refreshLoginCookieIfNeeded() {
-        if (AppDataService.isLocalModeSync()) return  // 本地模式与服务端账号互斥
-        activityScope.launch {
-            if (AppDataService.isLoggedIn() && AppDataService.hasAutoLoginData()) {
-                Log.d(TAG, "Auto refreshing login cookie...")
-                refreshLoginCookie()
-            }
-        }
-    }
-    
-    /**
-     * 刷新登录 cookie。
-     * POST /api/login 由 [AuthHelper] 接管，会手动跟随 3xx 重定向（含跨 http/https），
-     * 重定向后的真实 baseUrl 会被回写到 [AppDataService]，下次起所有请求直接打到真实地址。
-     */
-    private suspend fun refreshLoginCookie() {
-        try {
-            val serverUrl = AppDataService.getServerUrl() ?: return
-            val username = AppDataService.getUsername() ?: return
-            val password = AppDataService.getPassword() ?: return
-
-            val result = withContext(Dispatchers.IO) {
-                AuthHelper.postLogin(serverUrl, username, password)
-            }
-
-            if (result.responseCode == 200 && result.cookies.isNotEmpty()) {
-                AppDataService.saveUserData(
-                    serverUrl = result.baseUrl,
-                    username = username,
-                    password = password,
-                    cookies = result.cookies,
-                )
-                Log.d(TAG, "Login cookie refreshed successfully (baseUrl=${result.baseUrl})")
-            } else {
-                Log.w(TAG, "Failed to refresh login cookie, response code: ${result.responseCode}")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error refreshing login cookie: ${e.message}")
-        }
-    }
-    
     /**
      * 调整屏幕密度，确保在不同 TV 设备上保持一致的视觉效果
      * 
