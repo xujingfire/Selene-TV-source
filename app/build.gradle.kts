@@ -9,8 +9,8 @@ plugins {
     kotlin("plugin.serialization") version "2.1.0"
 }
 
-// 稳定签名：从仓库根目录 key.properties 读取密码/别名，storeFile 默认指向已提交的 key.jks。
-// CI 在构建前用 secrets 写出 key.properties；本地缺失时回退 debug 签名，保证可正常编译。
+// 稳定签名：如仓库根目录存在自建的 key.properties 与签名密钥，则用于 release 构建；
+// 本地或 CI 缺失时自动回退 debug 签名，保证独立构建与发布流程正常编译。
 val keystorePropsFile = rootProject.file("key.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) FileInputStream(keystorePropsFile).use { load(it) }
@@ -19,15 +19,15 @@ val keystoreFile = rootProject.file(keystoreProps.getProperty("storeFile") ?: "k
 val hasReleaseSigning = keystorePropsFile.exists() && keystoreFile.exists()
 
 android {
-    namespace = "org.moontechlab.selenetv"
+    namespace = "com.aitv.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "org.moontechlab.selenetv"
+        applicationId = "com.aitv.app"
         minSdk = 23
         targetSdk = 36
-        versionCode = 20
-        versionName = "1.4.7"
+        versionCode = 1
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

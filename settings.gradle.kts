@@ -22,6 +22,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SeleneTV"
+rootProject.name = "AiTV"
 include(":app")
 include(":baselineprofile")

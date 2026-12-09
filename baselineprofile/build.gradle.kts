@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "org.moontechlab.selenetv.baselineprofile"
+    namespace = "com.aitv.app.baselineprofile"
     compileSdk = 36
 
     defaultConfig {
