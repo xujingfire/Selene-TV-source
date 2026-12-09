@@ -15,8 +15,8 @@ import java.io.File
  */
 object UpdateService {
     private const val TAG = "UpdateService"
-    private const val LATEST_URL =
-        "https://api.github.com/repos/MoonTechLab/Selene-TV/releases/latest"
+    internal const val LATEST_URL =
+        "https://api.github.com/repos/xujingfire/Selene-TV-source/releases/latest"
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 

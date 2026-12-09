@@ -103,4 +103,24 @@ class UpdateLogicTest {
     fun cooldownConstantIsSixHours() {
         assertEquals(6 * 60 * 60 * 1000L, UpdateLogic.COOLDOWN_MILLIS)
     }
+
+    @Test
+    fun updateEndpointTargetsForkRepoAndMatchesWorkflowApks() {
+        assertEquals(
+            "https://api.github.com/repos/xujingfire/Selene-TV-source/releases/latest",
+            UpdateService.LATEST_URL,
+        )
+        val workflowAssets = listOf(
+            GithubAsset("app-arm64-v8a-release.apk", "https://example.com/arm64.apk", 10),
+            GithubAsset("app-armeabi-v7a-release.apk", "https://example.com/armeabi.apk", 9),
+        )
+        assertEquals(
+            "arm64-v8a" to workflowAssets[0],
+            UpdateLogic.selectAsset(listOf("arm64-v8a", "armeabi-v7a"), workflowAssets),
+        )
+        assertEquals(
+            "armeabi-v7a" to workflowAssets[1],
+            UpdateLogic.selectAsset(listOf("armeabi-v7a"), workflowAssets),
+        )
+    }
 }
