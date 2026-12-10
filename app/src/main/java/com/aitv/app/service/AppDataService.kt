@@ -50,7 +50,6 @@ object AppDataService {
     private const val KEY_AI_VISION_API_KEY = "ai_vision_api_key"
     private const val KEY_AI_VISION_MODEL = "ai_vision_model"
     private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
-    private const val KEY_WATERMARK_MASK_ENABLED = "watermark_mask_enabled"
 
     private lateinit var prefs: SharedPreferences
 
@@ -105,9 +104,6 @@ object AppDataService {
     private var autoSkipAdEnabledCache: Boolean = true
 
     @Volatile
-    private var watermarkMaskEnabledCache: Boolean = true
-
-    @Volatile
     private var appCacheDir: java.io.File? = null
 
     /**
@@ -160,7 +156,6 @@ object AppDataService {
         aiVisionApiKeyCache = prefs.getString(KEY_AI_VISION_API_KEY, "") ?: ""
         aiVisionModelCache = prefs.getString(KEY_AI_VISION_MODEL, "") ?: ""
         autoSkipAdEnabledCache = prefs.getBoolean(KEY_AUTO_SKIP_AD_ENABLED, true)
-        watermarkMaskEnabledCache = prefs.getBoolean(KEY_WATERMARK_MASK_ENABLED, true)
         // 每次启动生成新的 session token
         generateSessionToken()
     }
@@ -796,13 +791,6 @@ object AppDataService {
     suspend fun saveAutoSkipAdEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
         prefs.edit().putBoolean(KEY_AUTO_SKIP_AD_ENABLED, enabled).apply()
         autoSkipAdEnabledCache = enabled
-    }
-
-    fun isWatermarkMaskEnabledSync(): Boolean = watermarkMaskEnabledCache
-
-    suspend fun saveWatermarkMaskEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
-        prefs.edit().putBoolean(KEY_WATERMARK_MASK_ENABLED, enabled).apply()
-        watermarkMaskEnabledCache = enabled
     }
 
     fun getCacheDirSync(): java.io.File? = appCacheDir

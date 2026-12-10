@@ -69,9 +69,6 @@ android {
     buildFeatures {
         compose = true
     }
-    androidResources {
-        noCompress += "tflite"
-    }
     packaging {
         resources {
             excludes += listOf(
@@ -135,8 +132,6 @@ dependencies {
     
     // QRCode
     implementation("io.github.g0dkar:qrcode-kotlin:4.2.0")
-    // 离线中文 OCR（片头/暗场文字广告卡本地识别）
-    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

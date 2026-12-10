@@ -53,7 +53,6 @@ import com.aitv.app.service.DoubanCacheService
 import com.aitv.app.service.SearchCacheService
 import com.aitv.app.service.SubscriptionService
 import com.aitv.app.service.UpdateService
-import com.aitv.app.service.WatermarkGuardService
 import qrcode.QRCode
 import java.net.NetworkInterface
 import com.aitv.app.ui.AnimatedSelectDialog
@@ -183,11 +182,7 @@ fun SettingsTab(
     // AI 去广告优选配置
     var purityCheckEnabled by remember { mutableStateOf(AppDataService.isPurityCheckEnabledSync()) }
     var autoSkipAdEnabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
-    var watermarkMaskEnabled by remember { mutableStateOf(AppDataService.isWatermarkMaskEnabledSync()) }
     var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
-    var watermarkLibraryCount by remember { mutableIntStateOf(0) }
-    var showClearWatermarkDialog by remember { mutableStateOf(false) }
-    val watermarkLibraryFocusRequester = remember { FocusRequester() }
     var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
     var aiVisionApiKey by remember { mutableStateOf(AppDataService.getAiVisionApiKeySync()) }
     var aiVisionModel by remember { mutableStateOf(AppDataService.getAiVisionModelSync()) }
@@ -220,7 +215,6 @@ fun SettingsTab(
             selectedIp = ips.find { it.startsWith("192.168.") } ?: ips.firstOrNull() ?: ""
         }
         subscriptions = withContext(Dispatchers.IO) { LocalStore.getSubscriptions() }
-        watermarkLibraryCount = withContext(Dispatchers.IO) { WatermarkGuardService.getLibrarySize() }
     }
 
     val subscriptionSummary = remember(subscriptions) {
@@ -427,15 +421,6 @@ fun SettingsTab(
                     },
                 )
                 SettingRow(
-                    label = "文字水印本地遮罩",
-                    value = if (watermarkMaskEnabled) "开启" else "关闭",
-                    onClick = {
-                        val next = !watermarkMaskEnabled
-                        watermarkMaskEnabled = next
-                        coroutineScope.launch { AppDataService.saveWatermarkMaskEnabled(next) }
-                    },
-                )
-                SettingRow(
                     label = "AI 视觉 API 地址",
                     value = aiVisionBaseUrl.ifEmpty { "未设置" },
                     onClick = { showAiVisionBaseUrlDialog = true },
@@ -456,6 +441,7 @@ fun SettingsTab(
                 SettingRow(
                     label = if (testingAiConnection) "测试 AI 连接中..." else "测试 AI 连接",
                     value = aiTestStatus.ifEmpty { "点击测试" },
+                    showDivider = false,
                     onClick = {
                         if (testingAiConnection) return@SettingRow
                         testingAiConnection = true
@@ -467,13 +453,6 @@ fun SettingsTab(
                             com.aitv.app.ui.MoonToast.show(res.summary)
                         }
                     },
-                )
-                SettingRow(
-                    label = "本地水印库",
-                    value = "已收录 $watermarkLibraryCount 条",
-                    showDivider = false,
-                    onClick = { showClearWatermarkDialog = true },
-                    modifier = Modifier.focusRequester(watermarkLibraryFocusRequester),
                 )
 
                 Spacer(modifier = Modifier.height(18.dp))
@@ -876,33 +855,6 @@ fun SettingsTab(
                 coroutineScope.launch {
                     com.aitv.app.service.DanmakuService.clearCache(context)
                     com.aitv.app.ui.MoonToast.show("弹幕缓存已清空")
-                }
-                onClose()
-            },
-            onDismiss = onClose,
-            confirmText = "清空",
-            confirmDestructive = true,
-            focusConfirm = false,
-        )
-    }
-
-    // 清空本地水印库确认弹框
-    AnimatedSelectDialog(
-        visible = showClearWatermarkDialog,
-        onDismiss = { showClearWatermarkDialog = false },
-        onClosed = { runCatching { watermarkLibraryFocusRequester.requestFocus() } },
-    ) { onClose ->
-        ConfirmDialogContent(
-            title = "清空本地水印库",
-            message = "当前已收录 $watermarkLibraryCount 条文字广告视觉指纹，清空后可重新通过 OCR 与 AI 自动学习。",
-            onConfirm = {
-                coroutineScope.launch(Dispatchers.IO) {
-                    WatermarkGuardService.clearLibrary()
-                    val count = WatermarkGuardService.getLibrarySize()
-                    withContext(Dispatchers.Main) {
-                        watermarkLibraryCount = count
-                        com.aitv.app.ui.MoonToast.show("本地水印库已清空")
-                    }
                 }
                 onClose()
             },

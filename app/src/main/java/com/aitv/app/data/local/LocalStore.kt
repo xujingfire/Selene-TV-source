@@ -10,7 +10,6 @@ import com.aitv.app.model.LiveSource
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResource
 import com.aitv.app.model.SubscriptionItem
-import com.aitv.app.model.WatermarkFingerprint
 import com.aitv.app.service.SubscriptionService
 import java.util.UUID
 
@@ -33,9 +32,6 @@ object LocalStore {
     private const val KEY_PLAY_RECORDS = "play_records"
     private const val KEY_FAVORITES = "favorites"
     private const val KEY_SEARCH_HISTORY = "search_history"
-    private const val KEY_WATERMARK_FINGERPRINTS = "watermark_fingerprints"
-    private const val KEY_WATERMARK_CUSTOM_KEYWORDS = "watermark_custom_keywords"
-    private const val MAX_WATERMARK_FINGERPRINTS = 200
 
     private lateinit var prefs: SharedPreferences
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
@@ -174,40 +170,6 @@ object LocalStore {
 
     fun saveSearchHistory(history: List<String>) {
         prefs.edit().putString(KEY_SEARCH_HISTORY, json.encodeToString(history)).apply()
-    }
-
-    // ==================== 本地水印指纹库 ====================
-
-    fun getWatermarkFingerprints(): List<WatermarkFingerprint> {
-        val s = prefs.getString(KEY_WATERMARK_FINGERPRINTS, null) ?: return emptyList()
-        return safeDecode("水印指纹库", emptyList()) {
-            json.decodeFromString<List<WatermarkFingerprint>>(s)
-        }
-    }
-
-    fun saveWatermarkFingerprints(items: List<WatermarkFingerprint>) {
-        val trimmed = if (items.size > MAX_WATERMARK_FINGERPRINTS) {
-            items.sortedByDescending { it.createdAt }.take(MAX_WATERMARK_FINGERPRINTS)
-        } else {
-            items
-        }
-        prefs.edit().putString(KEY_WATERMARK_FINGERPRINTS, json.encodeToString(trimmed)).apply()
-    }
-
-    fun clearWatermarkFingerprints() {
-        prefs.edit().remove(KEY_WATERMARK_FINGERPRINTS).apply()
-    }
-
-    fun getCustomWatermarkKeywords(): List<String> {
-        val s = prefs.getString(KEY_WATERMARK_CUSTOM_KEYWORDS, null) ?: return emptyList()
-        return safeDecode("自定义水印词库", emptyList()) {
-            json.decodeFromString<List<String>>(s)
-        }
-    }
-
-    fun saveCustomWatermarkKeywords(keywords: List<String>) {
-        val clean = keywords.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        prefs.edit().putString(KEY_WATERMARK_CUSTOM_KEYWORDS, json.encodeToString(clean)).apply()
     }
 
     // ==================== 清空 ====================
