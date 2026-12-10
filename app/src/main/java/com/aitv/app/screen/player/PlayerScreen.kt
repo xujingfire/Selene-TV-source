@@ -161,6 +161,15 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var adSkipBannerText by remember { mutableStateOf<String?>(null) }
     var adSkipBannerTick by remember { mutableIntStateOf(0) }
 
+    val watermarkMaskEnabled = remember { com.aitv.app.service.AppDataService.isWatermarkMaskEnabledSync() }
+    var activeWatermarkMask by remember(currentEpisode, currentSourceKey) {
+        mutableStateOf<com.aitv.app.service.NormalizedRect?>(null)
+    }
+    val episodeBenignHashes = remember(currentEpisode, currentSourceKey) { mutableSetOf<Long>() }
+    val episodeMaskedWindows = remember(currentEpisode, currentSourceKey) {
+        mutableListOf<Triple<Long, Long, com.aitv.app.service.NormalizedRect>>()
+    }
+
     // 弹幕（Phase 2：多源聚合，形态 C）。开关由设置项 danmakuEnabled 控制。
     // 进页/切集只并发跑 search 得命中源（danmakuMatches），弹幕正文按选中源（selectedDanmakuKey）按需拉取，
     // 已拉取的按 key 存内存（danmakuCommentsByKey，每集重建），切源零延迟。
@@ -373,6 +382,119 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         controller.seekTo(com.aitv.app.service.AdSkipService.computeSkipTargetMs(hit, durationMs))
         adSkipBannerText = com.aitv.app.service.AdSkipService.formatSkipMessage(hit, positionMs)
         adSkipBannerTick++
+    }
+    // 片头/暗场黑屏文字广告卡实时检测 + 本地 OCR/指纹库 + 局部纯黑遮罩
+    LaunchedEffect(currentEpisode, currentSourceKey, watermarkMaskEnabled) {
+        activeWatermarkMask = null
+        if (!watermarkMaskEnabled) return@LaunchedEffect
+        var activeWinIdx = -1
+        var bannerShownForCurrentCard = false
+        while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true) {
+            val pos = controller.positionMs
+            val intervalMs = when {
+                activeWatermarkMask != null -> 250L
+                pos <= 180_000L -> 400L
+                else -> 1000L
+            }
+            kotlinx.coroutines.delay(intervalMs)
+
+            if (!controller.hasStarted) {
+                activeWatermarkMask = null
+                activeWinIdx = -1
+                continue
+            }
+
+            // 拖回重看命中本集已记录遮罩时间窗（提前 500ms 预盖）→ 零延迟套用局部遮罩
+            val nowPos = controller.positionMs
+            val cachedWin = episodeMaskedWindows.firstOrNull { (s, e, _) -> nowPos in (s - 500L)..e }
+            if (cachedWin != null) {
+                activeWatermarkMask = cachedWin.third
+                continue
+            }
+
+            if (!controller.isPlaying) continue
+
+            val thumb = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                controller.captureFrame(160, 90)
+            } ?: continue
+
+            val (candidate, surfaceRect) = try {
+                val rect = com.aitv.app.service.NormalizedRect(
+                    left = thumb.surfaceLeftFrac,
+                    top = thumb.surfaceTopFrac,
+                    right = thumb.surfaceLeftFrac + thumb.surfaceWidthFrac,
+                    bottom = thumb.surfaceTopFrac + thumb.surfaceHeightFrac,
+                )
+                val cand = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val px = com.aitv.app.service.FrameWatermarkDetector.toFramePixels(thumb.bitmap)
+                    com.aitv.app.service.WatermarkGuardService.detectBlackTextCard(px)
+                }
+                cand to rect
+            } finally {
+                runCatching { thumb.bitmap.recycle() }
+            }
+
+            if (candidate == null) {
+                if (activeWinIdx in episodeMaskedWindows.indices) {
+                    val prev = episodeMaskedWindows[activeWinIdx]
+                    if (nowPos > prev.first) {
+                        episodeMaskedWindows[activeWinIdx] = prev.copy(second = nowPos)
+                    }
+                    activeWinIdx = -1
+                }
+                activeWatermarkMask = null
+                bannerShownForCurrentCard = false
+                continue
+            }
+
+            if (activeWinIdx in episodeMaskedWindows.indices) {
+                val mapped = com.aitv.app.service.WatermarkGuardService.mapToScreenRect(
+                    candidate.textBox,
+                    surfaceRect.left,
+                    surfaceRect.top,
+                    surfaceRect.right - surfaceRect.left,
+                    surfaceRect.bottom - surfaceRect.top,
+                )
+                val prev = episodeMaskedWindows[activeWinIdx]
+                val mergedRect = com.aitv.app.service.NormalizedRect(
+                    left = minOf(prev.third.left, mapped.left),
+                    top = minOf(prev.third.top, mapped.top),
+                    right = maxOf(prev.third.right, mapped.right),
+                    bottom = maxOf(prev.third.bottom, mapped.bottom),
+                )
+                activeWatermarkMask = mergedRect
+                episodeMaskedWindows[activeWinIdx] = Triple(prev.first, maxOf(prev.second, nowPos + 400L), mergedRect)
+                continue
+            }
+
+            val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.aitv.app.service.WatermarkGuardService.evaluateCandidate(
+                    candidate = candidate,
+                    captureHighRes = {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            controller.captureFrame(640, 360)
+                        }
+                    },
+                    benignHashes = episodeBenignHashes,
+                    surfaceRect = surfaceRect,
+                )
+            }
+            if (hit != null) {
+                val startT = controller.positionMs
+                activeWatermarkMask = hit.screenRect
+                episodeMaskedWindows.add(Triple(startT, startT + 1_500L, hit.screenRect))
+                activeWinIdx = episodeMaskedWindows.lastIndex
+                if (!bannerShownForCurrentCard) {
+                    bannerShownForCurrentCard = true
+                    adSkipBannerText = when (hit.source) {
+                        "fingerprint" -> "已通过指纹秒遮文字广告"
+                        "ai" -> "已通过 AI 遮罩文字广告"
+                        else -> "已本地遮罩文字广告"
+                    }
+                    adSkipBannerTick++
+                }
+            }
+        }
     }
     // 加载某源「当前播放进度附近」尚未加载的分块（当前块 + 下一块），增量并入累积列表（去重）。
     suspend fun loadNearChunks(key: String) {
@@ -680,6 +802,24 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     ) {
 
         controller.VideoSurface(Modifier.fillMaxSize())
+
+        // 局部文字纯黑遮罩（紧贴视频画面之上，位于弹幕层与控制条下方）
+        val maskRect = activeWatermarkMask
+        if (maskRect != null) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val mw = maxWidth
+                val mh = maxHeight
+                Box(
+                    modifier = Modifier
+                        .offset(x = mw * maskRect.left, y = mh * maskRect.top)
+                        .size(
+                            width = mw * (maskRect.right - maskRect.left).coerceAtLeast(0f),
+                            height = mh * (maskRect.bottom - maskRect.top).coerceAtLeast(0f),
+                        )
+                        .background(Color.Black),
+                )
+            }
+        }
 
         // 弹幕层：叠在画面之上、压暗/控制条之下。区域决定占屏高度（上对齐）：1/3 / 半屏 / 全屏。
         // 只要弹幕开启就常驻挂载（不再按 comments 是否为空卸载/重建）——避免每集开头空窗、切换间隙频繁

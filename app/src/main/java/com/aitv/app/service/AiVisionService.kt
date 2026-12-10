@@ -58,7 +58,7 @@ object AiVisionService {
             "{\"has_ad_watermark\": true/false, \"has_spliced_ad\": true/false, \"reason\": \"12字以内简短说明\"}"
 
     private const val SINGLE_AD_PROMPT =
-        "这是一张影视剧视频片段中抽出的单张截图。请判断该画面是否为突兀插入的商业广告、博彩/App/二维码推广或插播片花（正常正片剧情、转场、片头片尾字幕或黑屏不算）。" +
+        "这是一张影视剧视频片段中抽出的单张截图。请判断该画面是否为突兀插入的商业广告、博彩/App/二维码推广或插播片花，或黑屏上显示的『本片由…赞助播出』等棋牌/博彩网址文字广告卡（正常正片剧情、电影片名、导演/主演演职员表、转场、对白字幕或纯黑屏不算广告）。" +
             "请仅返回一行 JSON，不要任何多余文字：" +
             "{\"is_ad\": true/false, \"reason\": \"12字以内简短说明\"}"
 
@@ -495,7 +495,7 @@ object AiVisionService {
                             put("type", JsonPrimitive("text"))
                             put(
                                 "text",
-                                JsonPrimitive("这是一张影视剧片段中抽出的截图。正常正片剧情、转场、片头片尾字幕或黑屏不算广告。"),
+                                JsonPrimitive("这是一张影视剧片段中抽出的截图。黑屏上显示的『本片由…赞助播出』等棋牌/博彩网址推广文字卡属于广告；正常正片剧情、转场、片名/导演/主演演职员表、对白字幕或纯黑屏不算广告。"),
                             )
                         },
                     )
@@ -518,7 +518,7 @@ object AiVisionService {
                             put("type", JsonPrimitive("noul"))
                             put(
                                 "instructions",
-                                JsonPrimitive("该截图是否为突兀插入的商业广告、博彩/App/二维码推广或插播推广视频画面？"),
+                                JsonPrimitive("该截图是否为突兀插入的商业广告、博彩/App/二维码推广、或黑屏『赞助播出』/赌博网址文字广告卡？"),
                             )
                         },
                     )

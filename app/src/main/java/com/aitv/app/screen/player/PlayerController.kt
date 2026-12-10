@@ -134,6 +134,29 @@ class PlayerController(
         exo.release()
     }
 
+    @MainThread
+    override fun captureFrame(width: Int, height: Int): CapturedVideoFrame? {
+        val pv = playerView ?: return null
+        val tv = pv.videoSurfaceView as? android.view.TextureView ?: return null
+        if (!tv.isAvailable || pv.width <= 0 || pv.height <= 0 || tv.width <= 0 || tv.height <= 0) {
+            return null
+        }
+        val bmp = runCatching { tv.getBitmap(width, height) }.getOrNull() ?: return null
+        val pvLoc = IntArray(2)
+        val tvLoc = IntArray(2)
+        pv.getLocationInWindow(pvLoc)
+        tv.getLocationInWindow(tvLoc)
+        val pw = pv.width.toFloat()
+        val ph = pv.height.toFloat()
+        return CapturedVideoFrame(
+            bitmap = bmp,
+            surfaceLeftFrac = (tvLoc[0] - pvLoc[0]).toFloat() / pw,
+            surfaceTopFrac = (tvLoc[1] - pvLoc[1]).toFloat() / ph,
+            surfaceWidthFrac = tv.width.toFloat() / pw,
+            surfaceHeightFrac = tv.height.toFloat() / ph,
+        )
+    }
+
     @Composable
     override fun VideoSurface(modifier: Modifier) {
         // texture_view 背景的 PlayerView：视频随覆盖层一起淡出（见 R.layout.player_view_texture）。

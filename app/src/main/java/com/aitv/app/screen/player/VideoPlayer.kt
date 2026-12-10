@@ -35,10 +35,21 @@ interface VideoPlayer {
     fun syncProgress()
     fun release()
 
+    /** 从当前渲染表面抽取缩略帧与画面归一化区域；非 TextureView 后端返回 null。 */
+    fun captureFrame(width: Int = 160, height: Int = 90): CapturedVideoFrame? = null
+
     /** 视频画面：各实现自行渲染（Exo→PlayerView；MPV→SurfaceView）。 */
     @Composable
     fun VideoSurface(modifier: Modifier)
 }
+
+data class CapturedVideoFrame(
+    val bitmap: android.graphics.Bitmap,
+    val surfaceLeftFrac: Float = 0f,
+    val surfaceTopFrac: Float = 0f,
+    val surfaceWidthFrac: Float = 1f,
+    val surfaceHeightFrac: Float = 1f,
+)
 
 enum class VideoResizeMode {
     FIT,   // 适应：保持比例，留黑边（默认）

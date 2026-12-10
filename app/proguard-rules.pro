@@ -70,3 +70,9 @@
 -dontwarn org.mozilla.javascript.**
 # 宿主桥接：方法经 Rhino LiveConnect 反射调用，不可混淆/裁剪
 -keep class com.aitv.app.service.danmaku.DanmakuHostBridge { *; }
+
+# ---- ML Kit 本地中文 OCR ----
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn org.tensorflow.**
