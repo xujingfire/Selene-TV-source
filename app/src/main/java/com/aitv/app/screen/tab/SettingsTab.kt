@@ -47,6 +47,7 @@ import com.aitv.app.data.local.LocalStore
 import com.aitv.app.model.SubscriptionItem
 import com.aitv.app.screen.SubscriptionManagerDialog
 import com.aitv.app.server.RemoteControlServer
+import com.aitv.app.service.AiVisionService
 import com.aitv.app.service.AppDataService
 import com.aitv.app.service.DoubanCacheService
 import com.aitv.app.service.SearchCacheService
@@ -188,6 +189,8 @@ fun SettingsTab(
     var showAiVisionBaseUrlDialog by remember { mutableStateOf(false) }
     var showAiVisionApiKeyDialog by remember { mutableStateOf(false) }
     var showAiVisionModelDialog by remember { mutableStateOf(false) }
+    var testingAiConnection by remember { mutableStateOf(false) }
+    var aiTestStatus by remember { mutableStateOf("") }
     val aiVisionBaseUrlFocusRequester = remember { FocusRequester() }
     val aiVisionApiKeyFocusRequester = remember { FocusRequester() }
     val aiVisionModelFocusRequester = remember { FocusRequester() }
@@ -432,9 +435,24 @@ fun SettingsTab(
                 SettingRow(
                     label = "AI 视觉模型",
                     value = aiVisionModel.ifEmpty { "自动" },
-                    showDivider = false,
                     onClick = { showAiVisionModelDialog = true },
                     modifier = Modifier.focusRequester(aiVisionModelFocusRequester),
+                )
+                SettingRow(
+                    label = if (testingAiConnection) "测试 AI 连接中..." else "测试 AI 连接",
+                    value = aiTestStatus.ifEmpty { "点击测试" },
+                    showDivider = false,
+                    onClick = {
+                        if (testingAiConnection) return@SettingRow
+                        testingAiConnection = true
+                        aiTestStatus = "测试中..."
+                        coroutineScope.launch {
+                            val res = AiVisionService.testConnection()
+                            testingAiConnection = false
+                            aiTestStatus = if (res.success) "正常 · ${res.latencyMs}ms" else "失败"
+                            com.aitv.app.ui.MoonToast.show(res.summary)
+                        }
+                    },
                 )
 
                 Spacer(modifier = Modifier.height(18.dp))
@@ -724,6 +742,7 @@ fun SettingsTab(
                 coroutineScope.launch {
                     AppDataService.saveAiVisionBaseUrl(clean)
                     aiVisionBaseUrl = clean
+                    aiTestStatus = ""
                 }
                 onClose()
             },
@@ -746,6 +765,7 @@ fun SettingsTab(
                 coroutineScope.launch {
                     AppDataService.saveAiVisionApiKey(clean)
                     aiVisionApiKey = clean
+                    aiTestStatus = ""
                 }
                 onClose()
             },
@@ -768,6 +788,7 @@ fun SettingsTab(
                 coroutineScope.launch {
                     AppDataService.saveAiVisionModel(clean)
                     aiVisionModel = clean
+                    aiTestStatus = ""
                 }
                 onClose()
             },

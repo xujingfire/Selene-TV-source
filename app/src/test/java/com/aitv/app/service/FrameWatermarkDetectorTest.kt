@@ -1,5 +1,7 @@
 package com.aitv.app.service
 
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -93,5 +95,28 @@ class FrameWatermarkDetectorTest {
         )
         assertTrue(result.hasStaticWatermark)
         assertTrue(result.regions.any { !it.inLetterbox })
+    }
+
+    @Test
+    fun trimToMpegTsSync_strips_disguised_header_and_keeps_valid_or_non_ts() {
+        val tsPayload = ByteArray(188 * 3)
+        tsPayload[0] = 0x47
+        tsPayload[188] = 0x47
+        tsPayload[376] = 0x47
+
+        // 正常 0x47 开头直接原样返回
+        assertArrayEquals(tsPayload, FrameWatermarkDetector.trimToMpegTsSync(tsPayload))
+
+        // 模拟前面拼了 PNG/JPG 伪装头
+        val disguised = ByteArray(64 + tsPayload.size) { 0x55 }
+        disguised[0] = 0x89.toByte() // PNG magic
+        System.arraycopy(tsPayload, 0, disguised, 64, tsPayload.size)
+        val trimmed = FrameWatermarkDetector.trimToMpegTsSync(disguised)
+        assertEquals(tsPayload.size, trimmed.size)
+        assertEquals(0x47.toByte(), trimmed[0])
+
+        // 非 TS 数据原样保留
+        val randomBytes = ByteArray(512) { 0x12 }
+        assertArrayEquals(randomBytes, FrameWatermarkDetector.trimToMpegTsSync(randomBytes))
     }
 }

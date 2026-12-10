@@ -157,6 +157,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     val autoSkipAdEnabled = remember { com.aitv.app.service.AppDataService.isAutoSkipAdEnabledSync() }
     var adRanges by remember { mutableStateOf<List<com.aitv.app.service.AdTimeRange>>(emptyList()) }
     val skippedAdStarts = remember(currentEpisode, currentSourceKey) { mutableSetOf<Long>() }
+    var lastAdSkipElapsedMs by remember(currentEpisode, currentSourceKey) { androidx.compose.runtime.mutableLongStateOf(0L) }
     var adSkipBannerText by remember { mutableStateOf<String?>(null) }
     var adSkipBannerTick by remember { mutableIntStateOf(0) }
 
@@ -319,11 +320,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0))
     }
 
-    // 周期把播放器后端位置同步到 State
+    // 周期把播放器后端位置同步到 State（有已知中插广告段时加密至 250ms 以配合提前 600ms 跳播消闪帧）
     LaunchedEffect(Unit) {
         while (true) {
             controller.syncProgress()
-            kotlinx.coroutines.delay(500)
+            kotlinx.coroutines.delay(if (autoSkipAdEnabled && adRanges.isNotEmpty()) 250 else 500)
         }
     }
     // 每集拉取跳过段（best-effort，失败空列表）
@@ -350,9 +351,15 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             com.aitv.app.service.AdSkipService.detectAdRanges(playUrl)
         }.getOrDefault(emptyList())
     }
-    // 播放中命中已确认的中插广告区间时自动跳过，并记住已跳段起点防死循环
+    // 播放中命中已确认的中插广告区间时自动跳过；拖回广告前 3s 自动重新布防，并配合 2.5s 冷却防抖
     LaunchedEffect(positionMs, durationMs, isPlaying, controller.hasStarted, adRanges, autoSkipAdEnabled) {
-        if (!autoSkipAdEnabled || !controller.hasStarted || !isPlaying || adRanges.isEmpty()) {
+        if (!autoSkipAdEnabled || !controller.hasStarted || adRanges.isEmpty()) {
+            return@LaunchedEffect
+        }
+        com.aitv.app.service.AdSkipService.rearmSkippedRanges(skippedAdStarts, positionMs)
+        if (!isPlaying) return@LaunchedEffect
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastAdSkipElapsedMs < com.aitv.app.service.AdSkipService.SKIP_COOLDOWN_MS) {
             return@LaunchedEffect
         }
         val hit = com.aitv.app.service.AdSkipService.pickAdRangeToSkip(
@@ -362,6 +369,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             skippedStartTimesMs = skippedAdStarts,
         ) ?: return@LaunchedEffect
         skippedAdStarts.add(hit.startMs)
+        lastAdSkipElapsedMs = now
         controller.seekTo(com.aitv.app.service.AdSkipService.computeSkipTargetMs(hit, durationMs))
         adSkipBannerText = com.aitv.app.service.AdSkipService.formatSkipMessage(hit, positionMs)
         adSkipBannerTick++

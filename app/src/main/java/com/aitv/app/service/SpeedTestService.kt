@@ -49,7 +49,7 @@ object SpeedTestService {
     private const val MAX_CONCURRENT_SOURCES = 6      // 源级并发上限
     private const val MAX_CONCURRENT_VISUAL = 2       // 端侧抽帧/AI 视觉并发上限（保护低内存盒子的硬解器）
     private const val PER_SOURCE_TIMEOUT_MS = 8000L   // 单源协程超时
-    private const val VISUAL_VERIFY_TIMEOUT_MS = 5000L // 单源视觉复核超时
+    private const val VISUAL_VERIFY_TIMEOUT_MS = 12000L // 单源视觉复核超时
     private const val VISUAL_TOP_K = 3                // 仅复核前 N 名 CLEAN 候选源
     private const val CALL_TIMEOUT_MS = 8000L         // 单次 HTTP 调用硬上限
     private const val UA =
@@ -87,6 +87,7 @@ object SpeedTestService {
     ) = coroutineScope {
         val phase1Results = ConcurrentHashMap<String, SourceSpeed>()
         val urlByKey = ConcurrentHashMap<String, String>()
+        val mediaPlaylistByKey = ConcurrentHashMap<String, Pair<String, String>>()
 
         sources.mapNotNull { source ->
             val url = testUrl(source) ?: return@mapNotNull null
@@ -95,17 +96,20 @@ object SpeedTestService {
             async(Dispatchers.IO) {
                 // 单个源的任何异常（非法 URL、读取中断、解析失败等）都只记 FAILED，
                 // 绝不能逃逸到主线程 scope 导致整个 App 闪退。
-                val result = try {
+                val outcome = try {
                     sourceGate.withPermit {
                         withTimeoutOrNull(PER_SOURCE_TIMEOUT_MS) { probe(url) }
-                    } ?: SourceSpeed(state = SpeedTestState.FAILED)
+                    } ?: ProbeOutcome(SourceSpeed(state = SpeedTestState.FAILED))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    SourceSpeed(state = SpeedTestState.FAILED)
+                    ProbeOutcome(SourceSpeed(state = SpeedTestState.FAILED))
                 }
-                phase1Results[key] = result
-                onResult(key, result)
+                if (outcome.mediaUrl != null && outcome.mediaContent != null) {
+                    mediaPlaylistByKey[key] = outcome.mediaUrl to outcome.mediaContent
+                }
+                phase1Results[key] = outcome.speed
+                onResult(key, outcome.speed)
             }
         }.awaitAll()
 
@@ -123,11 +127,12 @@ object SpeedTestService {
 
         topClean.map { (key, baseResult) ->
             val streamUrl = urlByKey[key] ?: return@map null
+            val mediaPlaylist = mediaPlaylistByKey[key]
             async(Dispatchers.IO) {
                 val updated = try {
                     visualGate.withPermit {
                         withTimeoutOrNull(VISUAL_VERIFY_TIMEOUT_MS) {
-                            visualVerify(streamUrl, baseResult)
+                            visualVerify(streamUrl, baseResult, mediaPlaylist)
                         }
                     }
                 } catch (e: CancellationException) {
@@ -142,8 +147,27 @@ object SpeedTestService {
         }.filterNotNull().awaitAll()
     }
 
-    private suspend fun visualVerify(streamUrl: String, baseResult: SourceSpeed): SourceSpeed? {
-        val frames = FrameWatermarkDetector.sampleTwoFrames(streamUrl) ?: return null
+    private suspend fun visualVerify(
+        streamUrl: String,
+        baseResult: SourceSpeed,
+        mediaPlaylist: Pair<String, String>?,
+    ): SourceSpeed? {
+        val framesFromSegments = mediaPlaylist?.let { (mUrl, mContent) ->
+            val segs = HlsAdAnalyzer.parseTimelineSegments(mContent, mUrl)
+            val ts = HlsAdAnalyzer.pickSampleTwoTimestamps(segs)
+            if (ts != null) {
+                val segA = HlsAdAnalyzer.findSegmentAt(segs, ts.first)
+                val segB = HlsAdAnalyzer.findSegmentAt(segs, ts.second)
+                if (segA != null && segB != null) {
+                    FrameWatermarkDetector.sampleTwoFramesFromSegments(segA, segB)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        val frames = framesFromSegments ?: FrameWatermarkDetector.sampleTwoFrames(streamUrl) ?: return null
         val (frameA, frameB) = frames
         return try {
             if (AppDataService.hasAiVisionConfigSync()) {
@@ -178,9 +202,15 @@ object SpeedTestService {
         }
     }
 
+    private class ProbeOutcome(
+        val speed: SourceSpeed,
+        val mediaUrl: String? = null,
+        val mediaContent: String? = null,
+    )
+
     /** 解析单条 m3u8 的分辨率、下载速度与切片纯净度。任何环节异常 → FAILED。 */
-    private suspend fun probe(streamUrl: String): SourceSpeed = withContext(Dispatchers.IO) {
-        val content = getText(streamUrl) ?: return@withContext SourceSpeed(state = SpeedTestState.FAILED)
+    private suspend fun probe(streamUrl: String): ProbeOutcome = withContext(Dispatchers.IO) {
+        val content = getText(streamUrl) ?: return@withContext ProbeOutcome(SourceSpeed(state = SpeedTestState.FAILED))
         val variantUrl = HlsAdAnalyzer.extractFirstVariantUrl(content, streamUrl)
         val (mediaUrl, mediaContent) = if (variantUrl != null) {
             val sub = getText(variantUrl)
@@ -190,7 +220,7 @@ object SpeedTestService {
         }
 
         val segments = parseSegments(mediaContent, mediaUrl).ifEmpty { parseSegments(content, streamUrl) }
-        if (segments.isEmpty()) return@withContext SourceSpeed(state = SpeedTestState.FAILED)
+        if (segments.isEmpty()) return@withContext ProbeOutcome(SourceSpeed(state = SpeedTestState.FAILED))
 
         val declaredWidth = parseResolutionWidth(content).takeIf { it > 0 } ?: parseResolutionWidth(mediaContent)
         val sample = measureDownloadSpeed(segments)
@@ -214,15 +244,19 @@ object SpeedTestService {
             Triple(SourcePurity.UNKNOWN, 0, "")
         }
 
-        SourceSpeed(
-            state = SpeedTestState.DONE,
-            widthPx = widthPx,
-            speedKbps = sample.speedKbps,
-            quality = qualityLabel(widthPx),
-            speedLabel = speedLabel(sample.speedKbps),
-            purity = purity,
-            adSegmentCount = adCount,
-            purityReason = purityReason,
+        ProbeOutcome(
+            speed = SourceSpeed(
+                state = SpeedTestState.DONE,
+                widthPx = widthPx,
+                speedKbps = sample.speedKbps,
+                quality = qualityLabel(widthPx),
+                speedLabel = speedLabel(sample.speedKbps),
+                purity = purity,
+                adSegmentCount = adCount,
+                purityReason = purityReason,
+            ),
+            mediaUrl = mediaUrl,
+            mediaContent = mediaContent,
         )
     }
 

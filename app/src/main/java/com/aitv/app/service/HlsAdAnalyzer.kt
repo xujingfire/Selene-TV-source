@@ -9,6 +9,17 @@ data class AdTimeRange(
     val reason: String,
 )
 
+data class HlsTimelineSegment(
+    val index: Int,
+    val sequence: Long,
+    val url: String,
+    val startMs: Long,
+    val endMs: Long,
+    val keyMethod: HlsDecryptor.Method = HlsDecryptor.Method.NONE,
+    val keyUri: String? = null,
+    val ivHex: String? = null,
+)
+
 data class HlsAdReport(
     val totalDurationSec: Double,
     val totalSegments: Int,
@@ -73,6 +84,91 @@ object HlsAdAnalyzer {
             }
         }
         return null
+    }
+
+    /**
+     * 解析媒体播放列表的完整时间线（含序号与分段加密信息），供按时间点定位 `.ts` 分片抽帧。
+     */
+    fun parseTimelineSegments(m3u8Content: String, baseUrl: String): List<HlsTimelineSegment> {
+        if (m3u8Content.isBlank()) return emptyList()
+        if (m3u8Content.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return emptyList()
+
+        val result = mutableListOf<HlsTimelineSegment>()
+        var pendingDuration = 0.0
+        var hasPendingInf = false
+        var cursorMs = 0L
+        var nextSequence = 0L
+        var seenSegment = false
+        var keyMethod = HlsDecryptor.Method.NONE
+        var keyUri: String? = null
+        var ivHex: String? = null
+
+        for (raw in m3u8Content.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
+                    if (!seenSegment) {
+                        nextSequence = line.substringAfter(":").trim().toLongOrNull() ?: 0L
+                    }
+                }
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                    val normalizedLine = "#EXT-X-KEY:" + line.substringAfter(":")
+                    val tag = HlsDecryptor.parseKeyTag(normalizedLine, baseUrl)
+                    if (tag != null) {
+                        keyMethod = tag.method
+                        keyUri = tag.keyUri
+                        ivHex = tag.ivHex
+                    }
+                }
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    val durStr = line.substringAfter(":").substringBefore(",").trim()
+                    pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                    hasPendingInf = true
+                }
+                !line.startsWith("#") -> {
+                    seenSegment = true
+                    val absUrl = resolveUrl(line, baseUrl)
+                    val dur = if (hasPendingInf) pendingDuration else 0.0
+                    val durMs = (dur * 1000.0).roundToLong()
+                    result.add(
+                        HlsTimelineSegment(
+                            index = result.size,
+                            sequence = nextSequence++,
+                            url = absUrl,
+                            startMs = cursorMs,
+                            endMs = cursorMs + durMs,
+                            keyMethod = keyMethod,
+                            keyUri = keyUri,
+                            ivHex = ivHex,
+                        ),
+                    )
+                    cursorMs += durMs
+                    pendingDuration = 0.0
+                    hasPendingInf = false
+                }
+            }
+        }
+        return result
+    }
+
+    /** 按播放时间戳定位对应的切片；超出首尾时分别钳位至首片或末片。 */
+    fun findSegmentAt(segments: List<HlsTimelineSegment>, timeMs: Long): HlsTimelineSegment? {
+        if (segments.isEmpty()) return null
+        if (timeMs <= segments.first().startMs) return segments.first()
+        return segments.firstOrNull { timeMs in it.startMs until it.endMs } ?: segments.last()
+    }
+
+    /** 根据总时长为双帧对比选出两个间隔合理的采样时间戳。 */
+    fun pickSampleTwoTimestamps(segments: List<HlsTimelineSegment>): Pair<Long, Long>? {
+        if (segments.isEmpty()) return null
+        val totalMs = segments.last().endMs
+        return when {
+            totalMs >= 120_000L -> 20_000L to 90_000L
+            totalMs >= 20_000L -> (totalMs * 15L / 100L) to (totalMs * 55L / 100L)
+            segments.size >= 2 -> segments.first().startMs to segments[segments.size / 2].startMs
+            else -> segments.first().startMs to segments.first().startMs
+        }
     }
 
     fun analyze(m3u8Content: String, baseUrl: String): HlsAdReport {

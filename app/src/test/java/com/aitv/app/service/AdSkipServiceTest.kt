@@ -53,7 +53,33 @@ class AdSkipServiceTest {
     fun formats_skip_message_correctly() {
         val r = AdTimeRange(10_000L, 25_000L, "插播")
         assertEquals("已自动跳过插播广告 15s", AdSkipService.formatSkipMessage(r, 10_000L))
+        // 提前 600ms 跳过（9_400ms）仍显示完整广告时长 15s
+        assertEquals("已自动跳过插播广告 15s", AdSkipService.formatSkipMessage(r, 9_400L))
         assertEquals("已自动跳过插播广告 1s", AdSkipService.formatSkipMessage(r, 24_600L))
+    }
+
+    @Test
+    fun triggers_pre_skip_lead_and_rearms_when_user_seeks_back() {
+        val r = AdTimeRange(20_000L, 35_000L, "插播")
+        val skipped = mutableSetOf<Long>()
+
+        // 距离起点还有 700ms -> 未到 600ms 提前窗口
+        assertNull(AdSkipService.pickAdRangeToSkip(listOf(r), 19_300L, 120_000L, skipped))
+        // 距离起点 550ms -> 进入提前窗口，无闪帧立即跳过
+        assertEquals(r, AdSkipService.pickAdRangeToSkip(listOf(r), 19_450L, 120_000L, skipped))
+
+        skipped.add(r.startMs)
+        // 跳后留在附近不重复触发
+        assertNull(AdSkipService.pickAdRangeToSkip(listOf(r), 19_500L, 120_000L, skipped))
+
+        // 回退在 3 秒以内（17_500ms）保持不重布防
+        AdSkipService.rearmSkippedRanges(skipped, 17_500L)
+        assertTrue(r.startMs in skipped)
+
+        // 回退到起点前超过 3 秒（16_500ms）-> 重新布防，再次播到该位置会再跳过
+        AdSkipService.rearmSkippedRanges(skipped, 16_500L)
+        assertFalse(r.startMs in skipped)
+        assertEquals(r, AdSkipService.pickAdRangeToSkip(listOf(r), 19_500L, 120_000L, skipped))
     }
 
     @Test

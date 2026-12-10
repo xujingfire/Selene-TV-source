@@ -23,6 +23,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -30,6 +31,12 @@ data class AiVisionVerdict(
     val hasAdWatermark: Boolean,
     val hasSplicedAd: Boolean,
     val reason: String,
+)
+
+data class AiConnectionTestResult(
+    val success: Boolean,
+    val latencyMs: Long,
+    val summary: String,
 )
 
 /**
@@ -203,20 +210,49 @@ object AiVisionService {
         }
     }
 
+    internal fun extractErrorHint(rawBody: String): String {
+        if (rawBody.isBlank()) return ""
+        val msg = runCatching {
+            val el = json.parseToJsonElement(rawBody.trim())
+            val obj = (el as? JsonObject) ?: (el.jsonArray.firstOrNull() as? JsonObject)
+            obj?.get("error")?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                ?: obj?.get("message")?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.replace(Regex("""\s+"""), " ")?.trim().orEmpty()
+        if (msg.isEmpty()) return ""
+        val clipped = if (msg.length > 48) msg.take(48) + "…" else msg
+        return "：$clipped"
+    }
+
+    private fun effectiveModelName(baseUrl: String, model: String): String = when {
+        isGeminiDecisionModel(model) -> model.trim().removePrefix("models/").ifEmpty { "gemini-decision-1" }
+        isGeminiEndpoint(baseUrl) -> model.trim().removePrefix("models/").ifEmpty { DEFAULT_GEMINI_MODEL }
+        else -> model.trim().ifEmpty { DEFAULT_OPENAI_MODEL }
+    }
+
     suspend fun inspectFrames(frameA: Bitmap, frameB: Bitmap): AiVisionVerdict? {
         val baseUrl = AppDataService.getAiVisionBaseUrlSync().trim()
         val apiKey = AppDataService.getAiVisionApiKeySync().trim()
         if (baseUrl.isEmpty() || apiKey.isEmpty()) return null
         val model = AppDataService.getAiVisionModelSync().trim()
+        val displayModel = effectiveModelName(baseUrl, model)
 
         return withContext(Dispatchers.IO) {
             try {
+                val startMs = System.currentTimeMillis()
                 val base64Jpeg = stitchAndEncodeJpeg(frameA, frameB)
-                when {
+                val verdict = when {
                     isGeminiDecisionModel(model) -> callGeminiDecision(baseUrl, apiKey, model, base64Jpeg)
                     isGeminiEndpoint(baseUrl) -> callGemini(baseUrl, apiKey, model, base64Jpeg)
                     else -> callOpenAiCompatible(baseUrl, apiKey, model, base64Jpeg)
                 }
+                if (verdict != null) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    Log.i(
+                        TAG,
+                        "inspectFrames ok: model=$displayModel, ${elapsed}ms, watermark=${verdict.hasAdWatermark}, spliced=${verdict.hasSplicedAd}",
+                    )
+                }
+                verdict
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -234,20 +270,96 @@ object AiVisionService {
         val apiKey = AppDataService.getAiVisionApiKeySync().trim()
         if (baseUrl.isEmpty() || apiKey.isEmpty()) return null
         val model = AppDataService.getAiVisionModelSync().trim()
+        val displayModel = effectiveModelName(baseUrl, model)
 
         return withContext(Dispatchers.IO) {
             try {
+                val startMs = System.currentTimeMillis()
                 val base64Jpeg = encodeSingleJpeg(frame)
-                when {
+                val isAd = when {
                     isGeminiDecisionModel(model) -> callGeminiDecisionSingleAd(baseUrl, apiKey, model, base64Jpeg)
                     isGeminiEndpoint(baseUrl) -> callGeminiSingleAd(baseUrl, apiKey, model, base64Jpeg)
                     else -> callOpenAiSingleAd(baseUrl, apiKey, model, base64Jpeg)
                 }
+                if (isAd != null) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    Log.i(TAG, "isAdFrame ok: model=$displayModel, ${elapsed}ms, isAd=$isAd")
+                }
+                isAd
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "isAdFrame failed: ${e.message}")
                 null
+            }
+        }
+    }
+
+    /**
+     * 实测当前配置的 AI 视觉服务连通性与鉴权，返回耗时与明确结果文案。
+     */
+    suspend fun testConnection(): AiConnectionTestResult {
+        val baseUrl = AppDataService.getAiVisionBaseUrlSync().trim()
+        val apiKey = AppDataService.getAiVisionApiKeySync().trim()
+        if (baseUrl.isEmpty() || apiKey.isEmpty()) {
+            return AiConnectionTestResult(false, 0L, "请先填写 API 地址和 API Key")
+        }
+        val model = AppDataService.getAiVisionModelSync().trim()
+        val displayModel = effectiveModelName(baseUrl, model)
+
+        return withContext(Dispatchers.IO) {
+            val probeBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            val startMs = System.currentTimeMillis()
+            try {
+                probeBitmap.eraseColor(android.graphics.Color.rgb(16, 20, 24))
+                val base64Jpeg = encodeSingleJpeg(probeBitmap)
+                val req = when {
+                    isGeminiDecisionModel(model) ->
+                        buildSingleAdDecisionRequest(baseUrl, apiKey, model, base64Jpeg)
+                    isGeminiEndpoint(baseUrl) ->
+                        buildGeminiRequest(baseUrl, apiKey, model, SINGLE_AD_PROMPT, base64Jpeg)
+                    else ->
+                        buildOpenAiRequest(baseUrl, apiKey, model, SINGLE_AD_PROMPT, base64Jpeg)
+                }
+                visionClient.newCall(req).execute().use { resp ->
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    val text = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val hint = extractErrorHint(text)
+                        Log.w(TAG, "testConnection HTTP ${resp.code}: $hint")
+                        return@withContext AiConnectionTestResult(
+                            false,
+                            elapsed,
+                            "请求失败 (HTTP ${resp.code})$hint",
+                        )
+                    }
+                    val parsed: Boolean? = when {
+                        isGeminiDecisionModel(model) -> parseSingleAdDecisionResponse(text)
+                        isGeminiEndpoint(baseUrl) ->
+                            parseSingleAdVisionResponseJson(extractGeminiCandidateText(text))
+                        else ->
+                            parseSingleAdVisionResponseJson(extractOpenAiContent(text))
+                    }
+                    if (parsed != null) {
+                        Log.i(TAG, "testConnection ok: model=$displayModel, ${elapsed}ms")
+                        AiConnectionTestResult(true, elapsed, "连接成功 · $displayModel · ${elapsed}ms")
+                    } else {
+                        Log.w(TAG, "testConnection parse failed: $text")
+                        AiConnectionTestResult(false, elapsed, "响应解析失败（请检查地址或模型名）")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: SocketTimeoutException) {
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                Log.w(TAG, "testConnection timeout after ${elapsed}ms")
+                AiConnectionTestResult(false, elapsed, "连接超时，请检查代理或 API 地址")
+            } catch (e: Exception) {
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                Log.w(TAG, "testConnection failed: ${e.message}")
+                AiConnectionTestResult(false, elapsed, "连接失败：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                runCatching { probeBitmap.recycle() }
             }
         }
     }
@@ -365,12 +477,12 @@ object AiVisionService {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun callGeminiDecisionSingleAd(
+    private fun buildSingleAdDecisionRequest(
         baseUrl: String,
         apiKey: String,
         model: String,
         base64Jpeg: String,
-    ): Boolean? {
+    ): Request {
         val url = buildGeminiDecisionEndpoint(baseUrl)
         val cleanModel = model.trim().removePrefix("models/").ifEmpty { "gemini-decision-1" }
         val bodyJson = buildJsonObject {
@@ -414,12 +526,20 @@ object AiVisionService {
             )
         }.toString()
 
-        val req = Request.Builder()
+        return Request.Builder()
             .url(url)
             .header("x-goog-api-key", apiKey)
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
+    }
 
+    private fun callGeminiDecisionSingleAd(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        base64Jpeg: String,
+    ): Boolean? {
+        val req = buildSingleAdDecisionRequest(baseUrl, apiKey, model, base64Jpeg)
         visionClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 Log.w(TAG, "Gemini Decisions API single-ad error: ${resp.code}")
@@ -448,13 +568,13 @@ object AiVisionService {
         executeGeminiRaw(baseUrl, apiKey, model, SINGLE_AD_PROMPT, base64Jpeg)
             ?.let(::parseSingleAdVisionResponseJson)
 
-    private fun executeGeminiRaw(
+    private fun buildGeminiRequest(
         baseUrl: String,
         apiKey: String,
         model: String,
         prompt: String,
         base64Jpeg: String,
-    ): String? {
+    ): Request {
         val url = buildGeminiEndpoint(baseUrl, model, apiKey)
         val bodyJson = buildJsonObject {
             put(
@@ -492,23 +612,35 @@ object AiVisionService {
             )
         }.toString()
 
-        val req = Request.Builder()
+        return Request.Builder()
             .url(url)
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
+    }
 
+    private fun extractGeminiCandidateText(rawJson: String): String {
+        val root = json.parseToJsonElement(rawJson).jsonObject
+        return root["candidates"]?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("content")
+            ?.jsonObject?.get("parts")?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+            .orEmpty()
+    }
+
+    private fun executeGeminiRaw(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        prompt: String,
+        base64Jpeg: String,
+    ): String? {
+        val req = buildGeminiRequest(baseUrl, apiKey, model, prompt, base64Jpeg)
         visionClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 Log.w(TAG, "Gemini vision API error: ${resp.code}")
                 return null
             }
-            val text = resp.body?.string().orEmpty()
-            val root = json.parseToJsonElement(text).jsonObject
-            return root["candidates"]?.jsonArray?.firstOrNull()
-                ?.jsonObject?.get("content")
-                ?.jsonObject?.get("parts")?.jsonArray?.firstOrNull()
-                ?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
-                .orEmpty()
+            return extractGeminiCandidateText(resp.body?.string().orEmpty())
         }
     }
 
@@ -530,13 +662,13 @@ object AiVisionService {
         executeOpenAiRaw(baseUrl, apiKey, model, SINGLE_AD_PROMPT, base64Jpeg)
             ?.let(::parseSingleAdVisionResponseJson)
 
-    private fun executeOpenAiRaw(
+    private fun buildOpenAiRequest(
         baseUrl: String,
         apiKey: String,
         model: String,
         prompt: String,
         base64Jpeg: String,
-    ): String? {
+    ): Request {
         val url = buildOpenAiEndpoint(baseUrl)
         val effectiveModel = model.ifEmpty { DEFAULT_OPENAI_MODEL }
         val bodyJson = buildJsonObject {
@@ -571,23 +703,35 @@ object AiVisionService {
             )
         }.toString()
 
-        val req = Request.Builder()
+        return Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
+    }
 
+    private fun extractOpenAiContent(rawJson: String): String {
+        val root = json.parseToJsonElement(rawJson).jsonObject
+        return root["choices"]?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("message")
+            ?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+            .orEmpty()
+    }
+
+    private fun executeOpenAiRaw(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        prompt: String,
+        base64Jpeg: String,
+    ): String? {
+        val req = buildOpenAiRequest(baseUrl, apiKey, model, prompt, base64Jpeg)
         visionClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 Log.w(TAG, "OpenAI vision API error: ${resp.code}")
                 return null
             }
-            val text = resp.body?.string().orEmpty()
-            val root = json.parseToJsonElement(text).jsonObject
-            return root["choices"]?.jsonArray?.firstOrNull()
-                ?.jsonObject?.get("message")
-                ?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
-                .orEmpty()
+            return extractOpenAiContent(resp.body?.string().orEmpty())
         }
     }
 }

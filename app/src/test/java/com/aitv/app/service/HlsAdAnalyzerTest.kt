@@ -93,4 +93,47 @@ class HlsAdAnalyzerTest {
             HlsAdAnalyzer.extractFirstVariantUrl(master, "https://cdn.example.com/vod/master.m3u8"),
         )
     }
+
+    @Test
+    fun parses_timeline_segments_tracks_key_changes_and_finds_segments() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-KEY:METHOD=AES-128,URI="main.key"
+            #EXTINF:10.0,
+            seg_0.ts
+            #EXTINF:10.0,
+            seg_1.ts
+            #EXT-X-DISCONTINUITY
+            #EXT-X-KEY:METHOD=NONE
+            #EXTINF:15.0,
+            https://ad.example.com/midroll.ts
+            #EXT-X-DISCONTINUITY
+            #EXT-X-KEY:METHOD=AES-128,URI="main.key",IV=0x000000000000000000000000000000AA
+            #EXTINF:100.0,
+            seg_2.ts
+        """.trimIndent()
+
+        val segs = HlsAdAnalyzer.parseTimelineSegments(m3u8, "https://cdn.example.com/hls/index.m3u8")
+        assertEquals(4, segs.size)
+        assertEquals(100L, segs[0].sequence)
+        assertEquals(HlsDecryptor.Method.AES_128, segs[0].keyMethod)
+        assertEquals("https://cdn.example.com/hls/main.key", segs[0].keyUri)
+        assertEquals(0L, segs[0].startMs)
+        assertEquals(10_000L, segs[0].endMs)
+
+        assertEquals(102L, segs[2].sequence)
+        assertEquals(HlsDecryptor.Method.NONE, segs[2].keyMethod)
+        assertEquals("https://ad.example.com/midroll.ts", segs[2].url)
+
+        assertEquals(HlsDecryptor.Method.AES_128, segs[3].keyMethod)
+        assertEquals("0x000000000000000000000000000000AA", segs[3].ivHex)
+
+        assertEquals(segs[0], HlsAdAnalyzer.findSegmentAt(segs, -100L))
+        assertEquals(segs[2], HlsAdAnalyzer.findSegmentAt(segs, 25_000L))
+        assertEquals(segs[3], HlsAdAnalyzer.findSegmentAt(segs, 500_000L))
+
+        // 总时长 135s >= 120s -> 取 (20_000, 90_000)
+        assertEquals(20_000L to 90_000L, HlsAdAnalyzer.pickSampleTwoTimestamps(segs))
+    }
 }

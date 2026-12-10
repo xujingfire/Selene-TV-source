@@ -4,6 +4,10 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.Log
+import okhttp3.Request
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class FramePixels(
@@ -37,8 +41,15 @@ object FrameWatermarkDetector {
     private const val TAG = "FrameWatermarkDetector"
     private const val SAMPLE_WIDTH = 320
     private const val SAMPLE_HEIGHT = 180
+    private const val SEGMENT_FRAME_BYTE_BUDGET = 1024 * 1024
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+
+    private val segmentClient by lazy {
+        MediaHttp.httpClient.newBuilder()
+            .callTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun detectStaticWatermark(frameA: FramePixels, frameB: FramePixels): WatermarkDetectionResult {
         if (frameA.width <= 0 || frameA.height <= 0 ||
@@ -247,6 +258,121 @@ object FrameWatermarkDetector {
 
     private fun overlaps(a: WatermarkRegion, b: WatermarkRegion): Boolean =
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+
+    /**
+     * 扫描前 4KB 寻找连续 MPEG-TS 同步字节（0x47 间隔 188B），截去伪装头（如 PNG/JPG 伪装 TS 分片）。
+     */
+    internal fun trimToMpegTsSync(bytes: ByteArray): ByteArray {
+        if (bytes.size <= 188) return bytes
+        val sync = 0x47.toByte()
+        val scanLimit = minOf(bytes.size - 189, 4096)
+        for (i in 0..scanLimit) {
+            if (bytes[i] == sync &&
+                bytes[i + 188] == sync &&
+                (i + 376 >= bytes.size || bytes[i + 376] == sync)
+            ) {
+                return if (i == 0) bytes else bytes.copyOfRange(i, bytes.size)
+            }
+        }
+        return bytes
+    }
+
+    /**
+     * 直接下载单个 HLS 分片（最多采样 1MB，加密分片先 AES-128 解密并剥离伪装头），
+     * 写临时本地文件后交给 [MediaMetadataRetriever] 抽帧——比直接传入远程 .m3u8 URL 稳定得多。
+     */
+    fun sampleFrameFromSegment(
+        segment: HlsTimelineSegment,
+        keyCache: MutableMap<String, ByteArray> = mutableMapOf(),
+    ): Bitmap? {
+        if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED) return null
+        val rawBytes = downloadBytesLimited(segment.url, SEGMENT_FRAME_BYTE_BUDGET) ?: return null
+        if (rawBytes.isEmpty()) return null
+
+        val plainBytes = if (segment.keyMethod == HlsDecryptor.Method.AES_128 && segment.keyUri != null) {
+            val key = keyCache.getOrPut(segment.keyUri) {
+                downloadBytesLimited(segment.keyUri, 4096) ?: return null
+            }
+            if (key.size != 16) return null
+            val iv = HlsDecryptor.resolveIv(segment.ivHex, segment.sequence)
+            runCatching { HlsDecryptor.decryptCbc(rawBytes, key, iv) }.getOrNull() ?: return null
+        } else {
+            rawBytes
+        }
+
+        val tsBytes = trimToMpegTsSync(plainBytes)
+        val cacheDir = AppDataService.getCacheDirSync()
+            ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        var tempFile: File? = null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            tempFile = File.createTempFile("aitv_frame_", ".ts", cacheDir)
+            tempFile.writeBytes(tsBytes)
+            retriever.setDataSource(tempFile.absolutePath)
+            extractScaledFrame(retriever, 500_000L)
+                ?: extractScaledFrame(retriever, 0L)
+        } catch (e: Exception) {
+            Log.d(TAG, "sampleFrameFromSegment failed for ${segment.url}: ${e.message}")
+            null
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { tempFile?.delete() }
+        }
+    }
+
+    /**
+     * 复用同一个密钥缓存，从两个不同时间点的 HLS 分片抽取 320×180 位图。
+     */
+    fun sampleTwoFramesFromSegments(
+        segA: HlsTimelineSegment,
+        segB: HlsTimelineSegment,
+    ): Pair<Bitmap, Bitmap>? {
+        val keyCache = mutableMapOf<String, ByteArray>()
+        val f1 = sampleFrameFromSegment(segA, keyCache) ?: return null
+        if (segA.url == segB.url) {
+            val copy = f1.copy(f1.config ?: Bitmap.Config.ARGB_8888, false)
+            if (copy == null) {
+                runCatching { f1.recycle() }
+                return null
+            }
+            return f1 to copy
+        }
+        val f2 = sampleFrameFromSegment(segB, keyCache)
+        if (f2 == null) {
+            runCatching { f1.recycle() }
+            return null
+        }
+        return f1 to f2
+    }
+
+    private fun downloadBytesLimited(url: String, maxBytes: Int): ByteArray? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .header("Accept", "*/*")
+            .build()
+        return try {
+            segmentClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val stream = resp.body?.byteStream() ?: return null
+                val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    val keep = minOf(n, maxBytes - total)
+                    out.write(buf, 0, keep)
+                    total += keep
+                    if (keep < n) break
+                }
+                out.toByteArray()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "downloadBytesLimited failed for $url: ${e.message}")
+            null
+        }
+    }
 
     /**
      * 按指定时间戳列表批量抽取缩放帧（320×180）；仅建立一次 [MediaMetadataRetriever]。

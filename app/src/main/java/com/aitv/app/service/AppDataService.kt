@@ -103,10 +103,14 @@ object AppDataService {
     @Volatile
     private var autoSkipAdEnabledCache: Boolean = true
 
+    @Volatile
+    private var appCacheDir: java.io.File? = null
+
     /**
      * 初始化服务，需要在 Application 中调用
      */
     fun init(context: Context) {
+        appCacheDir = context.cacheDir
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         lowRamCache = computeLowRam(context)
         isLocalModeCache = true
@@ -788,4 +792,6 @@ object AppDataService {
         prefs.edit().putBoolean(KEY_AUTO_SKIP_AD_ENABLED, enabled).apply()
         autoSkipAdEnabledCache = enabled
     }
+
+    fun getCacheDirSync(): java.io.File? = appCacheDir
 }

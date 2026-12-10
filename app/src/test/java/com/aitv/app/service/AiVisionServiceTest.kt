@@ -149,4 +149,19 @@ class AiVisionServiceTest {
         )
         assertNull(AiVisionService.parseSingleAdVisionResponseJson("""{"reason": "no key"}"""))
     }
+
+    @Test
+    fun extracts_and_clips_error_hints_cleanly() {
+        assertEquals("", AiVisionService.extractErrorHint(""))
+        assertEquals("", AiVisionService.extractErrorHint("not json"))
+        assertEquals(
+            "：API key not valid",
+            AiVisionService.extractErrorHint("""{"error":{"code":400,"message":"API key   not\nvalid"}}"""),
+        )
+        val longMsg = "x".repeat(60)
+        val hint = AiVisionService.extractErrorHint("""[{"error":{"message":"$longMsg"}}]""")
+        assertTrue(hint.startsWith("："))
+        assertTrue(hint.endsWith("…"))
+        assertEquals(50, hint.length) // "：" + 48 + "…"
+    }
 }

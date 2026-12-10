@@ -1,6 +1,7 @@
 package com.aitv.app.service
 
 import android.graphics.Bitmap
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -27,8 +28,11 @@ object AdSkipService {
     private const val SNIFF_BYTES = 512
     private const val MIN_SKIP_REMAINING_MS = 1_500L
     private const val SKIP_LEAD_MARGIN_MS = 300L
+    internal const val PRE_SKIP_LEAD_MS = 600L
+    internal const val REARM_BEFORE_START_MS = 3_000L
+    internal const val SKIP_COOLDOWN_MS = 2_500L
     internal const val MAX_AI_VERIFY_RANGES = 8
-    private const val AI_VERIFY_TIMEOUT_MS = 12_000L
+    private const val AI_VERIFY_TIMEOUT_MS = 15_000L
     private const val CACHE_MAX_SIZE = 32
     private const val CALL_TIMEOUT_SECONDS = 8L
     private const val UA =
@@ -99,7 +103,7 @@ object AdSkipService {
         }
 
         val verified = if (hasAi) {
-            verifyRangesWithAi(playUrl, suspected)
+            verifyRangesWithAi(playUrl, mediaUrl, mediaContent, suspected)
         } else {
             suspected
         }
@@ -110,34 +114,75 @@ object AdSkipService {
 
     private suspend fun verifyRangesWithAi(
         playUrl: String,
+        mediaUrl: String,
+        mediaContent: String,
         suspected: List<AdTimeRange>,
     ): List<AdTimeRange> {
-        val candidates = suspected.take(MAX_AI_VERIFY_RANGES)
-        val midPoints = candidates.map { range ->
-            range.startMs + (range.endMs - range.startMs) / 2L
-        }
-        val sampled = mutableMapOf<Long, Bitmap>()
-        return try {
-            withTimeoutOrNull(AI_VERIFY_TIMEOUT_MS) {
-                val frames = FrameWatermarkDetector.sampleFramesAt(playUrl, midPoints)
-                sampled.putAll(frames)
-                if (frames.isEmpty()) {
-                    suspected
-                } else {
+        val timelineSegments = HlsAdAnalyzer.parseTimelineSegments(mediaContent, mediaUrl)
+        val result = if (timelineSegments.isNotEmpty()) {
+            val keyCache = mutableMapOf<String, ByteArray>()
+            try {
+                withTimeoutOrNull(AI_VERIFY_TIMEOUT_MS) {
                     filterVerifiedRanges(suspected) { range ->
                         val mid = range.startMs + (range.endMs - range.startMs) / 2L
-                        val bmp = frames[mid] ?: return@filterVerifiedRanges null
-                        AiVisionService.isAdFrame(bmp)
+                        val seg = HlsAdAnalyzer.findSegmentAt(timelineSegments, mid)
+                            ?: return@filterVerifiedRanges null
+                        val bmp = FrameWatermarkDetector.sampleFrameFromSegment(seg, keyCache)
+                            ?: return@filterVerifiedRanges null
+                        try {
+                            AiVisionService.isAdFrame(bmp)
+                        } finally {
+                            runCatching { bmp.recycle() }
+                        }
                     }
-                }
-            } ?: suspected
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            suspected
-        } finally {
-            sampled.values.forEach { bmp -> runCatching { bmp.recycle() } }
+                } ?: suspected
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                suspected
+            }
+        } else {
+            val candidates = suspected.take(MAX_AI_VERIFY_RANGES)
+            val midPoints = candidates.map { range ->
+                range.startMs + (range.endMs - range.startMs) / 2L
+            }
+            val sampled = mutableMapOf<Long, Bitmap>()
+            try {
+                withTimeoutOrNull(AI_VERIFY_TIMEOUT_MS) {
+                    val frames = FrameWatermarkDetector.sampleFramesAt(playUrl, midPoints)
+                    sampled.putAll(frames)
+                    if (frames.isEmpty()) {
+                        suspected
+                    } else {
+                        filterVerifiedRanges(suspected) { range ->
+                            val mid = range.startMs + (range.endMs - range.startMs) / 2L
+                            val bmp = frames[mid] ?: return@filterVerifiedRanges null
+                            AiVisionService.isAdFrame(bmp)
+                        }
+                    }
+                } ?: suspected
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                suspected
+            } finally {
+                sampled.values.forEach { bmp -> runCatching { bmp.recycle() } }
+            }
         }
+        Log.i(
+            "AdSkipService",
+            "AI midroll verify: url=${playUrl.take(64)}, suspected=${suspected.size}, kept=${result.size}",
+        )
+        return result
+    }
+
+    /**
+     * 当播放进度回退到已跳过广告起点前超过 [REARM_BEFORE_START_MS] 时重新布防，
+     * 使得用户拖回重看时再次播到广告仍会自动跳过。
+     */
+    fun rearmSkippedRanges(skippedStartTimesMs: MutableSet<Long>, positionMs: Long) {
+        if (skippedStartTimesMs.isEmpty()) return
+        skippedStartTimesMs.removeAll { startMs -> positionMs < startMs - REARM_BEFORE_START_MS }
     }
 
     fun pickAdRangeToSkip(
@@ -150,8 +195,9 @@ object AdSkipService {
             if (range.endMs <= range.startMs) continue
             if (range.endMs - range.startMs < MIN_SKIP_REMAINING_MS) continue
             if (range.startMs in skippedStartTimesMs) continue
+            val triggerStart = (range.startMs - PRE_SKIP_LEAD_MS).coerceAtLeast(0L)
             val effectiveEnd = if (durationMs > 0L) minOf(range.endMs, durationMs) else range.endMs
-            if (positionMs in range.startMs until effectiveEnd &&
+            if (positionMs in triggerStart until effectiveEnd &&
                 effectiveEnd - positionMs >= MIN_SKIP_REMAINING_MS
             ) {
                 return range
@@ -166,7 +212,8 @@ object AdSkipService {
     }
 
     fun formatSkipMessage(range: AdTimeRange, currentPositionMs: Long): String {
-        val sec = (range.endMs - currentPositionMs).coerceAtLeast(1000L) / 1000L
+        val effectiveStart = maxOf(currentPositionMs, range.startMs)
+        val sec = ((range.endMs - effectiveStart).coerceAtLeast(1000L) + 500L) / 1000L
         return "已自动跳过插播广告 ${sec}s"
     }
 
