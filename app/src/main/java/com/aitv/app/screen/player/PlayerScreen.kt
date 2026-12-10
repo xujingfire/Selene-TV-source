@@ -615,13 +615,30 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         }
     }
 
-    // App 退到后台：强制保存 + 暂停播放
+    // App 退到后台：记录播放态 + 强制保存 + 暂停播放器与表面；回前台：重绑 TextureView、刷新首帧并恢复播放与控制条
+    var wasPlayingBeforePause by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                saveProgress(force = true)
-                controller.pause()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    wasPlayingBeforePause = controller.isPlaying
+                    saveProgress(force = true)
+                    controller.onHostPause()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    controller.onHostResume()
+                    dialogView.post {
+                        dialogView.requestLayout()
+                        dialogView.invalidate()
+                    }
+                    wake()
+                    if (wasPlayingBeforePause) {
+                        wasPlayingBeforePause = false
+                        if (!controller.isPlaying) controller.togglePlay()
+                    }
+                }
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

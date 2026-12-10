@@ -135,6 +135,27 @@ class PlayerController(
     }
 
     @MainThread
+    override fun onHostPause() {
+        pause()
+        playerView?.onPause()
+    }
+
+    @MainThread
+    override fun onHostResume() {
+        val pv = playerView ?: return
+        pv.onResume()
+        if (pv.player === exo) {
+            pv.player = null
+            pv.player = exo
+        }
+        pv.invalidate()
+        val st = exo.playbackState
+        if ((st == Player.STATE_READY || st == Player.STATE_BUFFERING) && exo.currentPosition > 0L) {
+            exo.seekTo(exo.currentPosition)
+        }
+    }
+
+    @MainThread
     override fun captureFrame(width: Int, height: Int): CapturedVideoFrame? {
         val pv = playerView ?: return null
         val tv = pv.videoSurfaceView as? android.view.TextureView ?: return null

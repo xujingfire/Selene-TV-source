@@ -42,11 +42,6 @@ class MainActivity : ComponentActivity() {
         adjustDensity()
         super.onCreate(savedInstanceState)
 
-        // Compose 内容铺满整屏并绘制不透明渐变背景 → DecorView 的窗口背景被完全遮挡，是每屏一层
-        // 白白浪费的全屏过度绘制（顶部标签栏等处实测达 4×）。运行期置空窗口背景 → 全 App 各屏 -1×。
-        // 启动那一帧仍由主题里的深色 windowBackground 兜底，避免白闪。
-        window.setBackgroundDrawable(null)
-
         // 设置遥控器按键回调
         RemoteControlServer.setKeyEventCallback { keyCode ->
             mainHandler.post {
@@ -102,6 +97,21 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onResume() {
+        super.onResume()
+        adjustDensity()
+        window.decorView.post {
+            window.decorView.requestLayout()
+            window.decorView.invalidate()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        adjustDensity()
+        window.decorView.postInvalidate()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         // 解除单例 RemoteControlServer 对本 Activity 的持有（回调 lambda 捕获了 this），避免泄漏。
@@ -128,6 +138,9 @@ class MainActivity : ComponentActivity() {
         
         // 计算目标 density：屏幕宽度 / 设计基准宽度
         val targetDensity = screenWidthPx / DESIGN_WIDTH_PX
+        if (kotlin.math.abs(displayMetrics.density - targetDensity) <= 0.01f) {
+            return
+        }
         val targetScaledDensity = targetDensity * (displayMetrics.scaledDensity / displayMetrics.density)
         val targetDensityDpi = (targetDensity * 160).toInt()
         

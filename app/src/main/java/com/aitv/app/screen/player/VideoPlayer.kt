@@ -31,6 +31,11 @@ interface VideoPlayer {
     fun pause()
     /** 跳到直播边缘；点播实现等价为 seek 到默认位置。直播 togglePlay 恢复前调用。 */
     fun seekToLiveEdge()
+    /** 宿主退到后台时调用。 */
+    fun onHostPause() { pause() }
+    /** 宿主回到前台时调用。 */
+    fun onHostResume() {}
+
     /** 把后端当前位置/缓冲/时长同步到状态；由宿主周期调用。 */
     fun syncProgress()
     fun release()
