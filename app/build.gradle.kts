@@ -18,6 +18,42 @@ val keystoreProps = Properties().apply {
 val keystoreFile = rootProject.file(keystoreProps.getProperty("storeFile") ?: "key.jks")
 val hasReleaseSigning = keystorePropsFile.exists() && keystoreFile.exists()
 
+// 版本号解析：优先使用 CI/命令行传入的 -PappVersionName / -PappVersionCode；
+// 未传入时若当前 commit 正好打在 vX.Y.Z tag 上则自动取 tag，否则回退到默认版本。
+fun computeVersionCode(versionName: String): Int {
+    val parts = versionName.trim().removePrefix("v").removePrefix("V").split(".")
+    val major = parts.getOrNull(0)?.toIntOrNull() ?: 1
+    val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
+    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
+    return major * 10000 + minor * 100 + patch
+}
+
+fun resolveGitTagVersion(): String? = runCatching {
+    val process = ProcessBuilder("git", "describe", "--tags", "--exact-match", "--match", "v*")
+        .directory(rootProject.projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val output = process.inputStream.bufferedReader().readText().trim()
+    if (process.waitFor() == 0 && output.startsWith("v")) {
+        output.removePrefix("v").takeIf { it.matches(Regex("""\d+(\.\d+)*""")) }
+    } else {
+        null
+    }
+}.getOrNull()
+
+val resolvedVersionName = (project.findProperty("appVersionName") as? String)
+    ?.trim()
+    ?.removePrefix("v")
+    ?.removePrefix("V")
+    ?.takeIf { it.isNotEmpty() }
+    ?: resolveGitTagVersion()
+    ?: "1.0.3"
+
+val resolvedVersionCode = (project.findProperty("appVersionCode") as? String)
+    ?.trim()
+    ?.toIntOrNull()
+    ?: computeVersionCode(resolvedVersionName)
+
 android {
     namespace = "com.aitv.app"
     compileSdk = 36
@@ -26,8 +62,8 @@ android {
         applicationId = "com.aitv.app"
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
