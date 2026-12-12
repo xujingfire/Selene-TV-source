@@ -70,22 +70,42 @@ private val CacheButtonBgFocused = Color(0xFFF39C12) // 缓存行聚焦填充：
 private val LogoutButtonBgFocused = Color(0xFFE74C3C) // 危险操作聚焦填充：实色红
 
 /**
- * 获取设备所有 IPv4 地址（除回环 IP）
+ * 判断网卡名称是否属于 VPN / 虚拟隧道 / 蜂窝 / 虚拟网卡
+ */
+private fun isVirtualOrTunnelInterface(name: String?): Boolean {
+    val lower = name?.lowercase() ?: return false
+    return lower.startsWith("tun") ||
+        lower.startsWith("tap") ||
+        lower.startsWith("ppp") ||
+        lower.startsWith("utun") ||
+        lower.startsWith("wg") ||
+        lower.startsWith("rmnet") ||
+        lower.startsWith("dummy")
+}
+
+/**
+ * 获取设备所有 IPv4 地址（除回环 IP），优先排除 VPN 虚拟网卡与 198.18.x.x Fake-IP
  */
 private fun getAllIpAddresses(): List<String> {
-    val allIps = mutableListOf<String>()
+    val preferredIps = mutableListOf<String>()
+    val fallbackIps = mutableListOf<String>()
     try {
         NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { networkInterface ->
             if (networkInterface.isUp && !networkInterface.isLoopback) {
+                val virtualIf = isVirtualOrTunnelInterface(networkInterface.name)
                 networkInterface.inetAddresses?.toList()?.forEach { address ->
-                    if (!address.isLoopbackAddress && address.hostAddress?.contains('.') == true) {
-                        address.hostAddress?.let { allIps.add(it) }
+                    val host = address.hostAddress
+                    if (!address.isLoopbackAddress && host != null && host.contains('.')) {
+                        fallbackIps.add(host)
+                        if (!virtualIf && !host.startsWith("198.18.")) {
+                            preferredIps.add(host)
+                        }
                     }
                 }
             }
         }
     } catch (_: Exception) {}
-    return allIps
+    return (if (preferredIps.isNotEmpty()) preferredIps else fallbackIps).distinct()
 }
 
 /**
@@ -1277,10 +1297,19 @@ private fun RemoteControlQrCode(
 ) {
     var qrBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var remoteUrl by remember { mutableStateOf("") }
+    var serverError by remember { mutableStateOf<String?>(null) }
     
-    // 当 selectedIp 变化时重新生成二维码
+    // 当 selectedIp 变化时确认遥控服务已启动并重新生成二维码
     LaunchedEffect(selectedIp) {
         withContext(Dispatchers.IO) {
+            val started = RemoteControlServer.ensureStarted()
+            if (!started) {
+                serverError = RemoteControlServer.getLastError() ?: "端口绑定失败"
+                remoteUrl = ""
+                qrBitmap = null
+                return@withContext
+            }
+            serverError = null
             val ip = selectedIp.ifEmpty { getPreferredIpAddress() }
             val port = RemoteControlServer.getPort()
             if (ip != null) {
@@ -1292,6 +1321,10 @@ private fun RemoteControlQrCode(
                         .renderToBytes()
                     qrBitmap = BitmapFactory.decodeByteArray(qrBytes, 0, qrBytes.size)
                 } catch (_: Exception) {}
+            } else {
+                serverError = "未获取到局域网 IP"
+                remoteUrl = ""
+                qrBitmap = null
             }
         }
     }
@@ -1324,13 +1357,17 @@ private fun RemoteControlQrCode(
                     .padding(8.dp)
             )
         } ?: Box(
-            modifier = Modifier.size(240.dp),
+            modifier = Modifier
+                .size(240.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(ItemBgDefault)
+                .padding(16.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "生成中...",
+                text = serverError?.let { "遥控服务启动失败：\n$it" } ?: "生成中...",
                 fontSize = 12.sp,
-                color = TextGray
+                color = if (serverError != null) Color(0xFFFF6B6B) else TextGray
             )
         }
         

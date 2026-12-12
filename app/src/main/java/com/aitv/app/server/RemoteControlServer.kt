@@ -1,30 +1,64 @@
 package com.aitv.app.server
 
 import android.util.Log
-import io.ktor.http.*
-import io.ktor.server.application.*
-import io.ktor.server.engine.*
-import io.ktor.server.netty.*
-import io.ktor.server.request.*
-import io.ktor.server.response.*
-import io.ktor.server.routing.*
-import kotlinx.coroutines.*
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 遥控器 Web 服务器 (Ktor 实现)
+ * 遥控器 Web 服务器（纯 JDK ServerSocket 轻量 HTTP/1.1 实现，无 Ktor/Netty 依赖，避免 Android R8 裁剪崩溃）
  */
 object RemoteControlServer {
     private const val TAG = "RemoteControlServer"
     private const val START_PORT = 28256
     private const val MAX_PORT_ATTEMPTS = 100
+    private const val SOCKET_TIMEOUT_MS = 5000
+    private const val MAX_HEADER_BYTES = 16 * 1024
+    private const val MAX_BODY_BYTES = 64 * 1024
+    private const val WORKER_POOL_SIZE = 4
 
-    private var server: ApplicationEngine? = null
+    private val lock = Any()
+    private val workerCounter = AtomicInteger(1)
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var acceptThread: Thread? = null
+
+    @Volatile
+    private var workerPool: ExecutorService? = null
+
+    @Volatile
     private var currentPort: Int = START_PORT
+
+    @Volatile
+    private var lastError: String? = null
+
+    @Volatile
     private var keyEventCallback: ((Int) -> Unit)? = null
+
+    @Volatile
     private var textInputCallback: ((String) -> Unit)? = null
 
     fun getPort(): Int = currentPort
+
+    fun isRunning(): Boolean {
+        val socket = serverSocket ?: return false
+        return !socket.isClosed && socket.isBound
+    }
+
+    fun getLastError(): String? = lastError
 
     fun setKeyEventCallback(callback: (Int) -> Unit) {
         keyEventCallback = callback
@@ -43,81 +77,394 @@ object RemoteControlServer {
         textInputCallback = null
     }
 
-    fun start(): Boolean {
-        if (server != null) {
-            Log.d(TAG, "Server already running on port $currentPort")
-            return true
-        }
+    fun start(): Boolean = startOnPort(START_PORT)
 
-        for (i in 0 until MAX_PORT_ATTEMPTS) {
-            val port = START_PORT + i
-            if (isPortAvailable(port)) {
+    /**
+     * 确保服务处于运行状态；若未启动或已异常关闭则尝试重新绑定。
+     */
+    fun ensureStarted(): Boolean {
+        if (isRunning()) return true
+        return start()
+    }
+
+    internal fun startOnPort(startPort: Int): Boolean {
+        synchronized(lock) {
+            if (isRunning()) {
+                logD("Server already running on port $currentPort")
+                return true
+            }
+            stopLocked()
+
+            var lastBindError: String? = null
+            for (i in 0 until MAX_PORT_ATTEMPTS) {
+                val port = startPort + i
+                var socket: ServerSocket? = null
                 try {
-                    server = embeddedServer(Netty, port = port, host = "0.0.0.0") {
-                        configureRouting()
-                    }.start(wait = false)
-                    currentPort = port
-                    Log.i(TAG, "Remote control server started on port $port")
+                    socket = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress("0.0.0.0", port), 50)
+                    }
+                    val pool = Executors.newFixedThreadPool(WORKER_POOL_SIZE) { runnable ->
+                        Thread(runnable, "RemoteControl-Worker-${workerCounter.getAndIncrement()}").apply {
+                            isDaemon = true
+                        }
+                    }
+                    val boundPort = socket.localPort
+                    val activeSocket = socket
+                    val acceptor = Thread({ acceptLoop(activeSocket, pool) }, "RemoteControl-Accept").apply {
+                        isDaemon = true
+                    }
+
+                    serverSocket = activeSocket
+                    workerPool = pool
+                    acceptThread = acceptor
+                    currentPort = boundPort
+                    lastError = null
+
+                    acceptor.start()
+                    logI("Remote control server started on 0.0.0.0:$boundPort")
                     return true
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to start server on port $port", e)
+                } catch (t: Throwable) {
+                    runCatching { socket?.close() }
+                    lastBindError = "${t::class.java.simpleName}: ${t.message ?: "bind failed"}"
+                    logW("Failed to bind remote control server on port $port: $lastBindError")
                 }
             }
+
+            lastError = lastBindError ?: "端口 $startPort..${startPort + MAX_PORT_ATTEMPTS - 1} 均不可用"
+            logE("Failed to start remote control server: $lastError")
+            return false
         }
-        Log.e(TAG, "Failed to find available port")
-        return false
     }
 
     fun stop() {
-        server?.stop(1000, 2000)
-        server = null
-        Log.i(TAG, "Remote control server stopped")
+        synchronized(lock) {
+            stopLocked()
+        }
+        logI("Remote control server stopped")
     }
 
-    private fun isPortAvailable(port: Int): Boolean {
-        return try {
-            ServerSocket(port).use { true }
-        } catch (e: Exception) {
-            false
+    private fun stopLocked() {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptThread?.interrupt()
+        acceptThread = null
+        workerPool?.shutdownNow()
+        workerPool = null
+    }
+
+    private fun acceptLoop(socket: ServerSocket, pool: ExecutorService) {
+        while (!socket.isClosed) {
+            val client = try {
+                socket.accept()
+            } catch (_: SocketException) {
+                break
+            } catch (t: Throwable) {
+                if (socket.isClosed) break
+                logW("Accept error: ${t.message}")
+                continue
+            }
+
+            try {
+                pool.execute { handleClient(client) }
+            } catch (_: RejectedExecutionException) {
+                runCatching { client.close() }
+                break
+            } catch (t: Throwable) {
+                runCatching { client.close() }
+                logW("Failed to dispatch client connection: ${t.message}")
+            }
         }
     }
 
-    private fun Application.configureRouting() {
-        routing {
-            get("/") { call.respondRedirect("/remote_control") }
-            get("/remote_control") { call.respondText(remoteControlHtml, ContentType.Text.Html) }
-            post("/api/key") {
-                try {
-                    val keyCode = call.receiveText().trim().toIntOrNull()
-                    if (keyCode != null) {
-                        Log.d(TAG, "Received key: $keyCode")
-                        keyEventCallback?.invoke(keyCode)
-                        call.respondText("""{"success":true}""", ContentType.Application.Json)
-                    } else {
-                        call.respond(HttpStatusCode.BadRequest)
-                    }
-                } catch (e: Exception) {
-                    call.respond(HttpStatusCode.BadRequest)
+    private fun handleClient(client: Socket) {
+        client.use { socket ->
+            try {
+                socket.soTimeout = SOCKET_TIMEOUT_MS
+                val input = BufferedInputStream(socket.getInputStream())
+                val output = socket.getOutputStream()
+
+                val rawHeaderBytes = readHeaderBytes(input) ?: return
+                if (rawHeaderBytes.isEmpty()) return
+
+                val headerText = String(rawHeaderBytes, Charsets.ISO_8859_1)
+                val lines = headerText.split("\r\n", "\n")
+                val requestLine = lines.firstOrNull()?.trim().orEmpty()
+                val parts = requestLine.split(" ").filter { it.isNotEmpty() }
+                if (parts.size < 2) {
+                    writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Bad Request")
+                    return
                 }
-            }
-            post("/api/text") {
-                try {
-                    val text = call.receiveText().trim()
-                    if (text.isNotEmpty()) {
-                        Log.d(TAG, "Received text: $text")
-                        textInputCallback?.invoke(text)
-                        call.respondText("""{"success":true}""", ContentType.Application.Json)
-                    } else {
-                        call.respond(HttpStatusCode.BadRequest)
+
+                val method = parts[0].uppercase(Locale.US)
+                val path = parts[1].substringBefore('?')
+
+                val headers = HashMap<String, String>(lines.size)
+                for (index in 1 until lines.size) {
+                    val line = lines[index]
+                    val colonIndex = line.indexOf(':')
+                    if (colonIndex > 0) {
+                        val name = line.substring(0, colonIndex).trim().lowercase(Locale.US)
+                        val value = line.substring(colonIndex + 1).trim()
+                        headers[name] = value
                     }
-                } catch (e: Exception) {
-                    call.respond(HttpStatusCode.BadRequest)
                 }
-            }
-            get("/api/ping") {
-                call.respondText("""{"pong":true}""", ContentType.Application.Json)
+
+                if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                }
+
+                val bodyBytes = when {
+                    headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true -> {
+                        readChunkedBody(input) ?: run {
+                            writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Invalid chunked body")
+                            return
+                        }
+                    }
+                    headers.containsKey("content-length") -> {
+                        val contentLength = headers["content-length"]?.toIntOrNull()
+                        if (contentLength == null || contentLength < 0) {
+                            writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Invalid Content-Length")
+                            return
+                        }
+                        if (contentLength > MAX_BODY_BYTES) {
+                            writeResponse(output, 413, "Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
+                            return
+                        }
+                        readFixedBody(input, contentLength) ?: run {
+                            writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Incomplete request body")
+                            return
+                        }
+                    }
+                    else -> ByteArray(0)
+                }
+
+                val headOnly = method == "HEAD"
+                when {
+                    method == "OPTIONS" -> {
+                        writeResponse(
+                            output = output,
+                            statusCode = 204,
+                            reason = "No Content",
+                            contentType = "text/plain; charset=utf-8",
+                            body = "",
+                            extraHeaders = mapOf("Allow" to "GET, HEAD, POST, OPTIONS")
+                        )
+                    }
+                    (method == "GET" || method == "HEAD") && path == "/" -> {
+                        writeResponse(
+                            output = output,
+                            statusCode = 302,
+                            reason = "Found",
+                            contentType = "text/plain; charset=utf-8",
+                            body = "",
+                            extraHeaders = mapOf("Location" to "/remote_control"),
+                            headOnly = headOnly
+                        )
+                    }
+                    (method == "GET" || method == "HEAD") && path == "/remote_control" -> {
+                        writeResponse(
+                            output = output,
+                            statusCode = 200,
+                            reason = "OK",
+                            contentType = "text/html; charset=utf-8",
+                            body = remoteControlHtml,
+                            headOnly = headOnly
+                        )
+                    }
+                    (method == "GET" || method == "HEAD") && path == "/api/ping" -> {
+                        writeResponse(
+                            output = output,
+                            statusCode = 200,
+                            reason = "OK",
+                            contentType = "application/json; charset=utf-8",
+                            body = """{"pong":true}""",
+                            headOnly = headOnly
+                        )
+                    }
+                    method == "POST" && path == "/api/key" -> {
+                        val keyCode = String(bodyBytes, Charsets.UTF_8).trim().toIntOrNull()
+                        if (keyCode != null) {
+                            logD("Received key: $keyCode")
+                            keyEventCallback?.invoke(keyCode)
+                            writeResponse(
+                                output = output,
+                                statusCode = 200,
+                                reason = "OK",
+                                contentType = "application/json; charset=utf-8",
+                                body = """{"success":true}"""
+                            )
+                        } else {
+                            writeResponse(
+                                output = output,
+                                statusCode = 400,
+                                reason = "Bad Request",
+                                contentType = "application/json; charset=utf-8",
+                                body = """{"success":false,"error":"invalid keyCode"}"""
+                            )
+                        }
+                    }
+                    method == "POST" && path == "/api/text" -> {
+                        val text = String(bodyBytes, Charsets.UTF_8).trim()
+                        if (text.isNotEmpty()) {
+                            logD("Received text: $text")
+                            textInputCallback?.invoke(text)
+                            writeResponse(
+                                output = output,
+                                statusCode = 200,
+                                reason = "OK",
+                                contentType = "application/json; charset=utf-8",
+                                body = """{"success":true}"""
+                            )
+                        } else {
+                            writeResponse(
+                                output = output,
+                                statusCode = 400,
+                                reason = "Bad Request",
+                                contentType = "application/json; charset=utf-8",
+                                body = """{"success":false,"error":"empty text"}"""
+                            )
+                        }
+                    }
+                    else -> {
+                        writeResponse(
+                            output = output,
+                            statusCode = 404,
+                            reason = "Not Found",
+                            contentType = "text/plain; charset=utf-8",
+                            body = "Not Found",
+                            headOnly = headOnly
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                logD("Client request ended with error: ${t.message}")
             }
         }
+    }
+
+    /**
+     * 从输入流读取原始 HTTP 请求头字节直到 \r\n\r\n（或 \n\n），严格保留后续 body 字节位置。
+     */
+    private fun readHeaderBytes(input: InputStream): ByteArray? {
+        val buffer = ByteArrayOutputStream(512)
+        var b0 = -1
+        var b1 = -1
+        var b2 = -1
+        while (true) {
+            val next = input.read()
+            if (next == -1) return if (buffer.size() == 0) null else buffer.toByteArray()
+            buffer.write(next)
+            if (buffer.size() > MAX_HEADER_BYTES) return null
+
+            if (b0 == '\r'.code && b1 == '\n'.code && b2 == '\r'.code && next == '\n'.code) {
+                val all = buffer.toByteArray()
+                return all.copyOf(all.size - 4)
+            }
+            if (b2 == '\n'.code && next == '\n'.code) {
+                val all = buffer.toByteArray()
+                return all.copyOf(all.size - 2)
+            }
+            b0 = b1
+            b1 = b2
+            b2 = next
+        }
+    }
+
+    private fun readFixedBody(input: InputStream, length: Int): ByteArray? {
+        if (length == 0) return ByteArray(0)
+        val result = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(result, offset, length - offset)
+            if (read == -1) return null
+            offset += read
+        }
+        return result
+    }
+
+    private fun readChunkedBody(input: InputStream): ByteArray? {
+        val output = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: return null
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: return null
+            if (chunkSize < 0) return null
+            if (chunkSize == 0) {
+                // 读取尾部空行结束
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                return output.toByteArray()
+            }
+            if (output.size() + chunkSize > MAX_BODY_BYTES) return null
+            val chunk = readFixedBody(input, chunkSize) ?: return null
+            output.write(chunk)
+            // 消耗 chunk 后的 CRLF
+            readAsciiLine(input) ?: return null
+        }
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val line = ByteArrayOutputStream(64)
+        var prev = -1
+        while (true) {
+            val next = input.read()
+            if (next == -1) return null
+            if (next == '\n'.code) {
+                val bytes = line.toByteArray()
+                val end = if (prev == '\r'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
+                return String(bytes, 0, end, Charsets.US_ASCII)
+            }
+            if (line.size() >= MAX_HEADER_BYTES) return null
+            line.write(next)
+            prev = next
+        }
+    }
+
+    private fun writeResponse(
+        output: OutputStream,
+        statusCode: Int,
+        reason: String,
+        contentType: String,
+        body: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        headOnly: Boolean = false
+    ) {
+        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        val headerBuilder = StringBuilder(256)
+            .append("HTTP/1.1 ").append(statusCode).append(' ').append(reason).append("\r\n")
+            .append("Content-Type: ").append(contentType).append("\r\n")
+            .append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            .append("Cache-Control: no-store\r\n")
+            .append("Connection: close\r\n")
+        extraHeaders.forEach { (k, v) ->
+            headerBuilder.append(k).append(": ").append(v).append("\r\n")
+        }
+        headerBuilder.append("\r\n")
+
+        output.write(headerBuilder.toString().toByteArray(Charsets.US_ASCII))
+        if (!headOnly && bodyBytes.isNotEmpty()) {
+            output.write(bodyBytes)
+        }
+        output.flush()
+    }
+
+    private fun logD(msg: String) {
+        runCatching { Log.d(TAG, msg) }
+    }
+
+    private fun logI(msg: String) {
+        runCatching { Log.i(TAG, msg) }
+    }
+
+    private fun logW(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
+    private fun logE(msg: String) {
+        runCatching { Log.e(TAG, msg) }
     }
 
 
