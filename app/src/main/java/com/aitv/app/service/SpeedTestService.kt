@@ -236,7 +236,9 @@ object SpeedTestService {
         val (purity, adCount, purityReason) = if (AppDataService.isPurityCheckEnabledSync()) {
             val report = HlsAdAnalyzer.analyze(mediaContent, mediaUrl)
             if (report.hasAd) {
-                Triple(SourcePurity.HAS_AD, report.adSegmentCount, report.reasons.firstOrNull().orEmpty())
+                val strong = report.suspectedAdRanges.any { it.confidence == AdConfidence.HIGH }
+                val label = if (strong) SourcePurity.HAS_AD else SourcePurity.SUSPECTED_AD
+                Triple(label, report.adSegmentCount, report.reasons.firstOrNull().orEmpty())
             } else {
                 Triple(SourcePurity.CLEAN, 0, "")
             }

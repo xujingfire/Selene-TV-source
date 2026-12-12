@@ -3,12 +3,15 @@ package com.aitv.app.service
 import java.net.URI
 import kotlin.math.roundToLong
 
+enum class AdConfidence { HIGH, MEDIUM, LOW }
+
 data class AdTimeRange(
     val startMs: Long,
     val endMs: Long,
     val reason: String,
     val startSegmentIndex: Int = -1,
     val endSegmentIndex: Int = -1,
+    val confidence: AdConfidence = AdConfidence.MEDIUM,
 )
 
 data class HlsStripResult(
@@ -41,39 +44,78 @@ data class HlsAdReport(
     val hasAd: Boolean get() = adSegmentCount > 0
 }
 
-/**
- * 纯 Kotlin 的 HLS (m3u8) 切片广告分析器：零网络/Android 依赖。
- *
- * 识别策略：
- * 1. 夹心 / 异域 / 异目录 `#EXT-X-DISCONTINUITY` 分段（时长 2~90s 且占比 < 20%）。
- * 2. 无 DISCONTINUITY 标签时的异域突刺（主域名占比 >= 70% 时突然切到其他域名 2~90s）。
- * 3. URL 命中显式广告路径关键词。
- */
+/** 分片级分析。只有短且明确标为广告的路径可以独立触发删除。 */
 object HlsAdAnalyzer {
-
-    private val AD_KEYWORDS = listOf(
-        "/ad/", "/ads/", "/adv/", "guanggao", "advert", "casino", "macau", "_ad.", "/gg/",
+    private val explicitPath = Regex(
+        """(?:^|/)(?:ads?|advertisements?|guanggao)(?:/|(?:[-_]?\d+)?\.(?:ts|m4s|mp4)$)""",
     )
+    private val possiblePath = Regex(
+        """(?:^|[/._-])(?:ads?|adv|advert|gg|casino|macau|guanggao)(?=$|[/._-]|\d)""",
+    )
+
+    private enum class Evidence(val confidence: AdConfidence, val reason: String) {
+        EXPLICIT(AdConfidence.HIGH, "明确广告路径"),
+        KEYWORD(AdConfidence.MEDIUM, "疑似广告路径"),
+        SOURCE_BREAK(AdConfidence.MEDIUM, "分段处短暂切换来源或目录"),
+        SAME_SOURCE_BREAK(AdConfidence.LOW, "同源短分段"),
+        CDN_CHANGE(AdConfidence.LOW, "短暂切换域名"),
+    }
 
     private data class SegmentInfo(
         val index: Int,
-        val url: String,
         val host: String,
         val dirPrefix: String,
         val durationSec: Double,
         val startMs: Long,
         val endMs: Long,
         val groupId: Int,
-        val hasAdKeyword: Boolean,
+        val pathEvidence: Evidence?,
     )
 
-    private data class GroupInfo(
-        val groupId: Int,
-        val segments: List<SegmentInfo>,
-        val durationSec: Double,
-        val dominantHost: String,
-        val dominantDir: String,
-    )
+    /**
+     * 本机服务只返回静态快照，不能替代直播窗口或截断的播放列表。
+     * 抽帧按独立文件读取，不能将同一文件的不同字节范围当成相同画面。
+     */
+    fun isVodPlaylist(content: String): Boolean {
+        var header = false
+        var hasSegment = false
+        var hasDuration = false
+        var ended = false
+        for (raw in content.lineSequence()) {
+            val line = raw.trim().removePrefix("\uFEFF")
+            if (line.isEmpty()) continue
+            if (!header) {
+                if (!line.equals("#EXTM3U", ignoreCase = true)) return false
+                header = true
+                continue
+            }
+            if (!line.startsWith("#")) {
+                if (!hasDuration || ended) return false
+                hasSegment = true
+                hasDuration = false
+                continue
+            }
+            when (line.substringBefore(':').uppercase()) {
+                "#EXT-X-ENDLIST" -> ended = true
+                "#EXT-X-STREAM-INF", "#EXT-X-I-FRAMES-ONLY", "#EXT-X-PART", "#EXT-X-SKIP",
+                "#EXT-X-PRELOAD-HINT", "#EXT-X-DEFINE", "#EXT-X-BYTERANGE" -> return false
+                "#EXT-X-MAP" -> if (hasSegment || hasDuration) return false
+                "#EXT-X-KEY" -> {
+                    val tag = HlsDecryptor.parseKeyTag("#EXT-X-KEY:" + line.substringAfter(':'), "") ?: return false
+                    if (tag.method == HlsDecryptor.Method.UNSUPPORTED ||
+                        (tag.method == HlsDecryptor.Method.AES_128 && tag.keyUri.isNullOrBlank())
+                    ) return false
+                }
+                "#EXTINF" -> {
+                    if (hasDuration || ended) return false
+                    val seconds = line.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: return false
+                    if (!seconds.isFinite() || seconds <= 0.0) return false
+                    hasDuration = true
+                }
+            }
+        }
+        return ended && hasSegment && !hasDuration
+    }
 
     /**
      * 若 [masterM3u8] 为含独立音频/字幕轨道引用的 Master Playlist（`#EXT-X-MEDIA` 含 `URI=`），
@@ -81,7 +123,7 @@ object HlsAdAnalyzer {
      */
     fun hasExternalMediaTracks(masterM3u8: String): Boolean {
         for (raw in masterM3u8.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) &&
                 line.contains("URI=", ignoreCase = true)
             ) {
@@ -102,7 +144,7 @@ object HlsAdAnalyzer {
         var bestUrl: String? = null
         var firstUrl: String? = null
         for (raw in masterM3u8.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
                 expectVariantUrl = true
@@ -131,7 +173,7 @@ object HlsAdAnalyzer {
     fun extractFirstVariantUrl(masterM3u8: String, baseUrl: String): String? {
         var expectVariantUrl = false
         for (raw in masterM3u8.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
                 expectVariantUrl = true
@@ -162,7 +204,7 @@ object HlsAdAnalyzer {
         var ivHex: String? = null
 
         for (raw in m3u8Content.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
@@ -181,7 +223,7 @@ object HlsAdAnalyzer {
                 }
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
                     val durStr = line.substringAfter(":").substringBefore(",").trim()
-                    pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                    pendingDuration = durStr.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: 0.0
                     hasPendingInf = true
                 }
                 !line.startsWith("#") -> {
@@ -231,6 +273,67 @@ object HlsAdAnalyzer {
         }
     }
 
+    private data class SegmentName(val prefix: String, val number: Long)
+
+    private fun segmentName(segment: HlsTimelineSegment): SegmentName? {
+        val file = segment.url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+        val path = file.substringBeforeLast('.')
+        val digits = path.takeLastWhile { it in '0'..'9' }
+        if (digits.length !in 1..12) return null
+        return SegmentName(path.dropLast(digits.length), digits.toLong())
+    }
+
+    /**
+     * 返回待视觉复核的位置，不直接产生删除区间。优先检查短暂打断编号规律的片段，
+     * 无线索时只抽查少量固定位置。完全同构的插播有可能落在抽样点之间。
+     */
+    fun hiddenProbeIndices(
+        segments: List<HlsTimelineSegment>,
+        maxProbes: Int,
+        knownRanges: List<AdTimeRange> = emptyList(),
+    ): List<Int> {
+        if (maxProbes <= 0 || segments.size < 5 || segments.last().endMs < 120_000L) return emptyList()
+        val limit = minOf(maxProbes, 4)
+        val probes = linkedSetOf<Int>()
+        val covered = BooleanArray(segments.size)
+        for (range in knownRanges) {
+            if (range.startSegmentIndex in segments.indices &&
+                range.endSegmentIndex in range.startSegmentIndex..segments.lastIndex
+            ) covered.fill(true, range.startSegmentIndex, range.endSegmentIndex + 1)
+        }
+        val names = segments.map { segmentName(it) }
+        var start = 2
+        while (start < names.lastIndex && probes.size < limit) {
+            val first = start++
+            val before = names[first - 1]
+            if (before == null || names[first - 2] != before.copy(number = before.number - 1)) continue
+            val next = before.copy(number = before.number + 1)
+            if (names[first] == next) continue
+            // 只考察紧接着的短片段。编号可能接着前段递增，或还原到原列表中的位置。
+            for (after in first + 1..minOf(first + 24, names.lastIndex)) {
+                if (segments[after].startMs - segments[first].startMs > 90_000L) break
+                val restored = names[after] ?: continue
+                if (restored.prefix != next.prefix) continue
+                if (restored.number != next.number && restored.number != next.number + after - first) continue
+                val middle = first + (after - first) / 2
+                if (!covered[middle]) probes.add(segments[middle].index)
+                start = after + 1
+                break
+            }
+        }
+        if (probes.isEmpty()) {
+            val duration = segments.last().endMs
+            for (percent in listOf(50, 25, 75, 40)) {
+                val sample = findSegmentAt(segments, duration * percent / 100) ?: continue
+                if (sample.index in 1 until segments.lastIndex && !covered[sample.index]) {
+                    probes.add(sample.index)
+                }
+                if (probes.size >= limit) break
+            }
+        }
+        return probes.toList()
+    }
+
     fun analyze(m3u8Content: String, baseUrl: String): HlsAdReport {
         if (m3u8Content.isBlank()) {
             return emptyReport()
@@ -248,12 +351,12 @@ object HlsAdAnalyzer {
         var cursorUs = 0L
 
         for (raw in m3u8Content.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
                     val durStr = line.substringAfter(":").substringBefore(",").trim()
-                    pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                    pendingDuration = durStr.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: 0.0
                     hasPendingInf = true
                 }
                 line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true) -> {
@@ -264,24 +367,28 @@ object HlsAdAnalyzer {
                 }
                 !line.startsWith("#") -> {
                     val absUrl = resolveUrl(line, baseUrl)
-                    val (host, dir) = parseHostAndDir(absUrl)
+                    val uri = runCatching { URI(absUrl) }.getOrNull()
+                    // 路径使用原始分隔符，避免域名、签名参数和 URL 编码的嵌套地址触发规则。
+                    val path = uri?.rawPath.orEmpty().lowercase()
                     val dur = if (hasPendingInf) pendingDuration else 0.0
                     val durUs = (dur * 1_000_000.0).roundToLong()
                     val startMs = cursorUs / 1000L
                     cursorUs += durUs
                     val endMs = cursorUs / 1000L
-                    val lowerUrl = absUrl.lowercase()
                     segments.add(
                         SegmentInfo(
                             index = segments.size,
-                            url = absUrl,
-                            host = host,
-                            dirPrefix = dir,
+                            host = uri?.host.orEmpty().lowercase(),
+                            dirPrefix = path.substringBeforeLast('/', ""),
                             durationSec = dur,
                             startMs = startMs,
                             endMs = endMs,
                             groupId = groupId,
-                            hasAdKeyword = AD_KEYWORDS.any { lowerUrl.contains(it) },
+                            pathEvidence = when {
+                                explicitPath.containsMatchIn(path) -> Evidence.EXPLICIT
+                                possiblePath.containsMatchIn(path) -> Evidence.KEYWORD
+                                else -> null
+                            },
                         )
                     )
                     pendingDuration = 0.0
@@ -295,173 +402,106 @@ object HlsAdAnalyzer {
         }
 
         val totalDuration = segments.sumOf { it.durationSec }
-        val markedReasons = LinkedHashMap<Int, String>()
+        val evidence = arrayOfNulls<Evidence>(segments.size)
+        fun isShortRun(duration: Double) = duration in 2.0..90.0 && duration < totalDuration * 0.20
 
-        // 短片 / 预告片（<= 60s 或 < 3 片）不做启发式误判，仅在显式命中广告 URL 时标记
-        val isShortClip = totalDuration <= 60.0 || segments.size < 3
-        if (isShortClip) {
-            for (seg in segments) {
-                if (seg.hasAdKeyword) {
-                    markedReasons[seg.index] = "广告关键词路径"
+        if (totalDuration > 60.0 && segments.size >= 3) {
+            // 逐片记录路径证据。一个 /ads/ 地址不能让前后同 CDN 的完整正片一起升级。
+            val explicitDuration = segments.filter { it.pathEvidence == Evidence.EXPLICIT }.sumOf { it.durationSec }
+            var i = 0
+            while (i < segments.size) {
+                val start = i
+                val signal = segments[i].pathEvidence
+                var duration = 0.0
+                while (i < segments.size && segments[i].pathEvidence == signal) {
+                    duration += segments[i++].durationSec
                 }
+                if (signal == null || !isShortRun(duration)) continue
+                val decision = if (signal == Evidence.EXPLICIT && explicitDuration >= totalDuration * 0.20) {
+                    Evidence.KEYWORD
+                } else signal
+                evidence.fill(decision, start, i)
             }
-            return buildReport(totalDuration, segments, discontinuityCount, markedReasons)
-        }
 
-        // 规则 1：#EXT-X-DISCONTINUITY 分组检测
-        val groups = segments.groupBy { it.groupId }.values.map { list ->
-            val dur = list.sumOf { it.durationSec }
-            val domHost = list.groupingBy { it.host }.eachCount().maxByOrNull { it.value }?.key ?: ""
-            val domDir = list.groupingBy { it.dirPrefix }.eachCount().maxByOrNull { it.value }?.key ?: ""
-            GroupInfo(
-                groupId = list.first().groupId,
-                segments = list,
-                durationSec = dur,
-                dominantHost = domHost,
-                dominantDir = domDir,
-            )
-        }
-
-        if (groups.size >= 2) {
-            val mainGroup = groups.maxByOrNull { it.durationSec }
-            val mainHost = mainGroup?.dominantHost.orEmpty()
-            val mainDir = mainGroup?.dominantDir.orEmpty()
-
-            groups.forEachIndexed { gi, g ->
-                val dur = g.durationSec
-                val ratio = if (totalDuration > 0.0) dur / totalDuration else 1.0
-                if (dur in 2.0..90.0 && ratio < 0.20) {
-                    val isSandwiched = gi > 0 &&
-                        gi < groups.lastIndex &&
-                        groups[gi - 1].durationSec > dur &&
-                        groups[gi + 1].durationSec > dur
-                    val hostDiffers = mainHost.isNotEmpty() && g.dominantHost != mainHost
-                    val dirDiffers = mainDir.isNotEmpty() && g.dominantDir != mainDir
-                    val keywordHit = g.segments.any { it.hasAdKeyword }
-
-                    val reason = when {
-                        keywordHit -> "DISCONTINUITY 广告路径切片"
-                        isSandwiched && (hostDiffers || dirDiffers) -> "夹心异源插播切片"
-                        isSandwiched -> "夹心 DISCONTINUITY 插播切片"
-                        hostDiffers || dirDiffers -> "DISCONTINUITY 异源/异目录切片"
-                        else -> null
-                    }
-                    if (reason != null) {
-                        g.segments.forEach { markedReasons.putIfAbsent(it.index, reason) }
+            val groups = segments.groupBy { it.groupId }.values.toList()
+            if (groups.size >= 2) {
+                val durations = groups.map { group -> group.sumOf { it.durationSec } }
+                val main = groups[durations.indices.maxBy { durations[it] }]
+                val mainHost = main.groupingBy { it.host }.eachCount().maxBy { it.value }.key
+                val mainDir = main.groupingBy { it.dirPrefix }.eachCount().maxBy { it.value }.key
+                for ((g, group) in groups.withIndex()) {
+                    val duration = durations[g]
+                    if (!isShortRun(duration)) continue
+                    val betweenLonger = g > 0 && g < groups.lastIndex &&
+                        durations[g - 1] > duration && durations[g + 1] > duration
+                    for (seg in group) {
+                        if (evidence[seg.index] != null) continue
+                        val changed = seg.host != mainHost || seg.dirPrefix != mainDir
+                        evidence[seg.index] = when {
+                            changed -> Evidence.SOURCE_BREAK
+                            betweenLonger -> Evidence.SAME_SOURCE_BREAK
+                            else -> null
+                        }
                     }
                 }
             }
-        }
 
-        // 规则 2：无 DISCONTINUITY（或漏标）时的异域突刺 / 显式广告关键词突刺
-        val hostDurations = segments.groupBy { it.host }.mapValues { (_, list) -> list.sumOf { it.durationSec } }
-        val topHostEntry = hostDurations.maxByOrNull { it.value }
-        val primaryHost = if (topHostEntry != null && totalDuration > 0.0 && topHostEntry.value / totalDuration >= 0.70) {
-            topHostEntry.key
-        } else {
-            null
-        }
-
-        var idx = 0
-        while (idx < segments.size) {
-            val seg = segments[idx]
-            val foreign = primaryHost != null && seg.host != primaryHost
-            if (!foreign && !seg.hasAdKeyword) {
-                idx++
-                continue
-            }
-            val runStart = idx
-            var runDur = 0.0
-            var anyKeyword = false
-            while (idx < segments.size) {
-                val cur = segments[idx]
-                val curForeign = primaryHost != null && cur.host != primaryHost
-                if (!curForeign && !cur.hasAdKeyword) break
-                runDur += cur.durationSec
-                if (cur.hasAdKeyword) anyKeyword = true
-                idx++
-            }
-            val ratio = if (totalDuration > 0.0) runDur / totalDuration else 1.0
-            val matchesSpike = (runDur in 2.0..90.0 && ratio < 0.20) || (anyKeyword && ratio < 0.35)
-            if (matchesSpike) {
-                val reason = if (anyKeyword) "广告关键词切片" else "异域插播突刺"
-                for (k in runStart until idx) {
-                    markedReasons.putIfAbsent(segments[k].index, reason)
+            // 单独切换 CDN 不足以证实插播，仅作为低置信度线索。
+            val mainHost = segments.groupBy { it.host }.mapValues { (_, group) -> group.sumOf { it.durationSec } }
+                .maxBy { it.value }.takeIf { it.value >= totalDuration * 0.70 }?.key
+            if (!mainHost.isNullOrEmpty()) {
+                i = 0
+                while (i < segments.size) {
+                    if (segments[i].host == mainHost) {
+                        i++
+                        continue
+                    }
+                    val start = i
+                    var duration = 0.0
+                    while (i < segments.size && segments[i].host != mainHost) {
+                        duration += segments[i++].durationSec
+                    }
+                    if (!isShortRun(duration)) continue
+                    for (idx in start until i) {
+                        if (evidence[idx] == null) evidence[idx] = Evidence.CDN_CHANGE
+                    }
                 }
             }
         }
 
-        return buildReport(totalDuration, segments, discontinuityCount, markedReasons)
-    }
-
-    private fun buildReport(
-        totalDuration: Double,
-        segments: List<SegmentInfo>,
-        discontinuityCount: Int,
-        markedReasons: Map<Int, String>,
-    ): HlsAdReport {
-        if (markedReasons.isEmpty()) {
-            return HlsAdReport(
-                totalDurationSec = totalDuration,
-                totalSegments = segments.size,
-                discontinuityCount = discontinuityCount,
-                suspectedAdRanges = emptyList(),
-                adSegmentCount = 0,
-                adDurationSec = 0.0,
-                reasons = emptyList(),
-            )
-        }
-
-        val sortedIndices = markedReasons.keys.sorted()
         val ranges = mutableListOf<AdTimeRange>()
-        var rangeStartIdx = sortedIndices.first()
-        var rangePrevIdx = rangeStartIdx
-        var currentReason = markedReasons[rangeStartIdx].orEmpty()
-
-        for (i in 1 until sortedIndices.size) {
-            val curIdx = sortedIndices[i]
-            if (curIdx == rangePrevIdx + 1) {
-                rangePrevIdx = curIdx
-            } else {
-                ranges.add(
-                    AdTimeRange(
-                        startMs = segments[rangeStartIdx].startMs,
-                        endMs = segments[rangePrevIdx].endMs,
-                        reason = currentReason,
-                        startSegmentIndex = rangeStartIdx,
-                        endSegmentIndex = rangePrevIdx,
-                    )
-                )
-                rangeStartIdx = curIdx
-                rangePrevIdx = curIdx
-                currentReason = markedReasons[curIdx].orEmpty()
+        var index = 0
+        var adDuration = 0.0
+        var count = 0
+        while (index < segments.size) {
+            val start = index
+            val signal = evidence[index]
+            while (index < segments.size && evidence[index] == signal) {
+                if (signal != null) adDuration += segments[index].durationSec
+                index++
             }
-        }
-        ranges.add(
-            AdTimeRange(
-                startMs = segments[rangeStartIdx].startMs,
-                endMs = segments[rangePrevIdx].endMs,
-                reason = currentReason,
-                startSegmentIndex = rangeStartIdx,
-                endSegmentIndex = rangePrevIdx,
+            if (signal == null) continue
+            count += index - start
+            ranges.add(
+                AdTimeRange(
+                    startMs = segments[start].startMs,
+                    endMs = segments[index - 1].endMs,
+                    reason = signal.reason,
+                    startSegmentIndex = start,
+                    endSegmentIndex = index - 1,
+                    confidence = signal.confidence,
+                ),
             )
-        )
-
-        val adDuration = sortedIndices.sumOf { segments[it].durationSec }
-        val distinctTriggers = markedReasons.values.distinct()
-        val summary = buildList {
-            add("检测到 ${ranges.size} 段疑似插播广告")
-            addAll(distinctTriggers)
         }
-
         return HlsAdReport(
             totalDurationSec = totalDuration,
             totalSegments = segments.size,
             discontinuityCount = discontinuityCount,
             suspectedAdRanges = ranges,
-            adSegmentCount = sortedIndices.size,
+            adSegmentCount = count,
             adDurationSec = adDuration,
-            reasons = summary,
+            reasons = if (ranges.isEmpty()) emptyList() else
+                listOf("检测到 ${ranges.size} 段疑似插播广告") + ranges.map { it.reason }.distinct(),
         )
     }
 
@@ -472,16 +512,14 @@ object HlsAdAnalyzer {
      * - 所有分片 URL、`#EXT-X-KEY` URI、`#EXT-X-MAP` URI 统一解析为绝对地址，便于本地代理服务回传。
      * - 剔除位置自动补齐单个 `#EXT-X-DISCONTINUITY`（若位于片头则不补），确保 ExoPlayer/MPV 接缝处时钟平滑衔接。
      * - 加密流（AES-128）若原播放列表未写显式 `IV=`，剔除片段后自动为后续分片补全原始媒体序号对应的显式 128-bit `IV=0x...`，防止序列号错位导致解密花屏/失败。
-     * - 遇到 `SAMPLE-AES` 或无 `@offset` 的相对 `#EXT-X-BYTERANGE` 时安全放弃剔除，原样返回。
+     * - 遇到 `SAMPLE-AES` 或 `#EXT-X-BYTERANGE` 时放弃剔除，原样返回。
      */
     fun stripSegments(
         m3u8Content: String,
         baseUrl: String,
         removeIndices: Set<Int>,
     ): HlsStripResult {
-        if (m3u8Content.isBlank() || removeIndices.isEmpty() ||
-            m3u8Content.contains("#EXT-X-STREAM-INF", ignoreCase = true)
-        ) {
+        if (removeIndices.isEmpty() || !isVodPlaylist(m3u8Content)) {
             return HlsStripResult(m3u8Content, 0, 0, 0L)
         }
 
@@ -497,7 +535,6 @@ object HlsAdAnalyzer {
             val url: String,
             val durationSec: Double,
             val extinfLine: String,
-            val byterangeLine: String?,
             val hadDiscontinuityBefore: Boolean,
             val keyState: KeyState,
             val extraTags: List<String>,
@@ -510,13 +547,12 @@ object HlsAdAnalyzer {
         var seenSegment = false
         var pendingExtinfLine: String? = null
         var pendingDuration = 0.0
-        var pendingByterange: String? = null
         var pendingDiscontinuity = false
         var pendingExtraTags = mutableListOf<String>()
         var currentKey = KeyState()
 
         for (raw in m3u8Content.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             when {
                 line.equals("#EXT-X-ENDLIST", ignoreCase = true) -> {
@@ -546,14 +582,7 @@ object HlsAdAnalyzer {
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
                     pendingExtinfLine = line
                     val durStr = line.substringAfter(":").substringBefore(",").trim()
-                    pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-                }
-                line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
-                    // 无 @offset 的相对字节范围依赖前一片末尾偏移，剔除分片会破坏偏移，安全回退
-                    if (!line.contains("@")) {
-                        return HlsStripResult(m3u8Content, 0, 0, 0L)
-                    }
-                    pendingByterange = line
+                    pendingDuration = durStr.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: 0.0
                 }
                 line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
                     val rewritten = rewriteTagUri(line, baseUrl)
@@ -580,7 +609,6 @@ object HlsAdAnalyzer {
                             url = resolveUrl(line, baseUrl),
                             durationSec = pendingDuration,
                             extinfLine = pendingExtinfLine ?: "#EXTINF:0.0,",
-                            byterangeLine = pendingByterange,
                             hadDiscontinuityBefore = pendingDiscontinuity,
                             keyState = currentKey,
                             extraTags = pendingExtraTags.toList(),
@@ -588,7 +616,6 @@ object HlsAdAnalyzer {
                     )
                     pendingExtinfLine = null
                     pendingDuration = 0.0
-                    pendingByterange = null
                     pendingDiscontinuity = false
                     pendingExtraTags = mutableListOf()
                 }
@@ -664,9 +691,6 @@ object HlsAdAnalyzer {
                 out.append(tag).append('\n')
             }
             out.append(seg.extinfLine).append('\n')
-            if (seg.byterangeLine != null) {
-                out.append(seg.byterangeLine).append('\n')
-            }
             out.append(seg.url).append('\n')
 
             emittedCount++
@@ -712,18 +736,6 @@ object HlsAdAnalyzer {
             URI(baseUrl).resolve(url).toString()
         } catch (_: Exception) {
             url
-        }
-    }
-
-    private fun parseHostAndDir(url: String): Pair<String, String> {
-        return try {
-            val uri = URI(url)
-            val host = uri.host?.lowercase().orEmpty()
-            val path = uri.path.orEmpty()
-            val dir = path.substringBeforeLast("/", "")
-            host to dir
-        } catch (_: Exception) {
-            "" to ""
         }
     }
 }

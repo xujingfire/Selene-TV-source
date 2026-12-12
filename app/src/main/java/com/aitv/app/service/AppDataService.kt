@@ -50,6 +50,9 @@ object AppDataService {
     private const val KEY_AI_VISION_API_KEY = "ai_vision_api_key"
     private const val KEY_AI_VISION_MODEL = "ai_vision_model"
     private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
+    private const val KEY_AD_PREFETCH = "ad_prefetch"
+    private const val KEY_AD_FINGERPRINT = "ad_fingerprint"
+    private const val KEY_HIDDEN_AD_PROBE = "hidden_ad_probe"
     private const val KEY_GITHUB_PROXY_URL = "github_proxy_url"
 
     private lateinit var prefs: SharedPreferences
@@ -784,6 +787,7 @@ object AppDataService {
         val clean = url.trim()
         prefs.edit().putString(KEY_AI_VISION_BASE_URL, clean).apply()
         aiVisionBaseUrlCache = clean
+        AdSkipService.invalidate()
     }
 
     fun getAiVisionApiKeySync(): String = aiVisionApiKeyCache
@@ -792,6 +796,7 @@ object AppDataService {
         val clean = apiKey.trim()
         prefs.edit().putString(KEY_AI_VISION_API_KEY, clean).apply()
         aiVisionApiKeyCache = clean
+        AdSkipService.invalidate()
     }
 
     fun getAiVisionModelSync(): String = aiVisionModelCache
@@ -800,6 +805,7 @@ object AppDataService {
         val clean = model.trim()
         prefs.edit().putString(KEY_AI_VISION_MODEL, clean).apply()
         aiVisionModelCache = clean
+        AdSkipService.invalidate()
     }
 
     fun hasAiVisionConfigSync(): Boolean =
@@ -810,6 +816,25 @@ object AppDataService {
     suspend fun saveAutoSkipAdEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
         prefs.edit().putBoolean(KEY_AUTO_SKIP_AD_ENABLED, enabled).apply()
         autoSkipAdEnabledCache = enabled
+        AdSkipService.invalidate()
+    }
+
+    fun isAdPrefetchEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_PREFETCH, true)
+    fun isAdFingerprintEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_FINGERPRINT, true)
+    fun isHiddenAdProbeEnabledSync() = ::prefs.isInitialized && prefs.getBoolean(KEY_HIDDEN_AD_PROBE, false)
+
+    fun saveAdPrefetchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AD_PREFETCH, enabled).apply()
+    }
+
+    fun saveAdFingerprintEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AD_FINGERPRINT, enabled).apply()
+        AdSkipService.invalidate()
+    }
+
+    fun saveHiddenAdProbeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HIDDEN_AD_PROBE, enabled).apply()
+        AdSkipService.invalidate()
     }
 
     fun getCacheDirSync(): java.io.File? = appCacheDir

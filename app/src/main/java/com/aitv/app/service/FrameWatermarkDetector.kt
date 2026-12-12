@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -275,6 +277,32 @@ object FrameWatermarkDetector {
             }
         }
         return bytes
+    }
+
+    /** 复核只用完整分片，截断的数据无法代表切片尾部。调用方在 finally 中回收三帧。 */
+    internal suspend fun sampleAdSegment(
+        segment: HlsTimelineSegment,
+        keys: MutableMap<String, ByteArray>,
+    ): Pair<List<Bitmap>, ByteArray>? {
+        val durationMs = segment.endMs - segment.startMs
+        if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED || durationMs !in 500L..30_000L) return null
+        suspend fun fetch(url: String, maxBytes: Int): ByteArray? {
+            val req = Request.Builder().url(url).header("User-Agent", UA).build()
+            return segmentClient.newCall(req).readAdResponse(maxBytes) { bytes, _ -> bytes }
+        }
+        val limit = if (AppDataService.isLowRamDeviceSync()) 2 else 4
+        val raw = fetch(segment.url, limit * SEGMENT_FRAME_BYTE_BUDGET) ?: return null
+        val plain = if (segment.keyMethod == HlsDecryptor.Method.AES_128) {
+            val uri = segment.keyUri ?: return null
+            val key = keys[uri] ?: fetch(uri, 16)?.takeIf { it.size == 16 }?.also { keys[uri] = it }
+                ?: return null
+            HlsDecryptor.decryptCbc(raw, key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
+        } else raw
+        val bytes = trimToMpegTsSync(plain)
+        if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) return null
+        currentCoroutineContext().ensureActive()
+        val frames = AdFrameDecoder.decode(bytes, durationMs) ?: return null
+        return frames to bytes
     }
 
     /**

@@ -7,6 +7,145 @@ import org.junit.Test
 
 class HlsAdAnalyzerTest {
 
+    private val baseUrl = "https://video.example/show/ep01/index.m3u8"
+
+    private fun episode(
+        count: Int = 40,
+        breaks: Set<Int> = emptySet(),
+        file: (Int) -> String = { "s$it.ts" },
+    ) = buildString {
+        appendLine("#EXTM3U")
+        appendLine("#EXT-X-TARGETDURATION:6")
+        repeat(count) { i ->
+            if (i in breaks) appendLine("#EXT-X-DISCONTINUITY")
+            appendLine("#EXTINF:6,")
+            appendLine(file(i))
+        }
+        appendLine("#EXT-X-ENDLIST")
+    }
+
+    @Test
+    fun cdn_change_and_same_path_break_alone_are_low_confidence() {
+        val cdn = episode { if (it in 10..12) "https://mirror.example/show/ep01/s$it.ts" else "s$it.ts" }
+        val discontinuity = episode(breaks = setOf(10, 13))
+        for (playlist in listOf(cdn, discontinuity)) {
+            val range = HlsAdAnalyzer.analyze(playlist, baseUrl).suspectedAdRanges.single()
+            assertEquals(AdConfidence.LOW, range.confidence)
+            assertEquals(18_000L, range.endMs - range.startMs)
+        }
+    }
+
+    @Test
+    fun only_explicit_short_paths_are_high_and_neighbours_keep_their_own_evidence() {
+        val playlist = episode {
+            when (it) {
+                10, 13 -> "https://mirror.example/show/ep01/s$it.ts"
+                11 -> "https://mirror.example/ADS/s$it.ts"
+                12 -> "https://mirror.example/gg/s$it.ts"
+                else -> "s$it.ts"
+            }
+        }
+        val report = HlsAdAnalyzer.analyze(playlist, baseUrl)
+        assertEquals(4, report.adSegmentCount)
+        assertEquals(listOf(10, 11, 12, 13), report.suspectedAdRanges.map { it.startSegmentIndex })
+        assertEquals(
+            listOf(AdConfidence.LOW, AdConfidence.HIGH, AdConfidence.MEDIUM, AdConfidence.LOW),
+            report.suspectedAdRanges.map { it.confidence },
+        )
+        assertEquals(11, report.suspectedAdRanges.single { it.confidence == AdConfidence.HIGH }.endSegmentIndex)
+    }
+
+    @Test
+    fun discontinuity_and_change_of_origin_need_visual_confirmation() {
+        val playlist = episode(breaks = setOf(10, 13)) {
+            if (it in 10..12) "/separate/clip$it.ts" else "s$it.ts"
+        }
+        assertEquals(
+            AdConfidence.MEDIUM,
+            HlsAdAnalyzer.analyze(playlist, baseUrl).suspectedAdRanges.single().confidence,
+        )
+    }
+
+    @Test
+    fun host_query_fragment_and_similar_words_are_not_ad_paths() {
+        val playlist = episode {
+            when (it) {
+                10 -> "s10.ts?redirect=/ads/ad.ts"
+                11 -> "s11.ts#casino"
+                12 -> "adventure_12.ts"
+                13 -> "s13.ts?sign=guanggao"
+                14 -> "s14.ts?next=https%3A%2F%2Ffoo%2Fad%2F"
+                else -> "s$it.ts"
+            }
+        }
+        assertFalse(HlsAdAnalyzer.analyze(playlist, "https://casino.example/main.m3u8").hasAd)
+    }
+
+    @Test
+    fun explicit_labels_cannot_auto_remove_short_clips_or_a_large_fraction_of_a_show() {
+        for (playlist in listOf(
+            episode(count = 8) { if (it == 3) "/ads/clip.ts" else "s$it.ts" },
+            episode { if (it % 4 == 0) "/ads/clip$it.ts" else "s$it.ts" },
+            episode { "/ads/s$it.ts" },
+        )) {
+            assertTrue(HlsAdAnalyzer.analyze(playlist, baseUrl).suspectedAdRanges.none {
+                it.confidence == AdConfidence.HIGH
+            })
+        }
+    }
+
+    @Test
+    fun hidden_probes_prefer_brief_file_and_number_changes_but_never_delete_by_themselves() {
+        val playlist = episode {
+            when (it) {
+                in 6..8 -> "block_0${it - 6}.ts"
+                in 20..22 -> "s${it + 100}.ts"
+                else -> "s$it.ts?token=${it + 72}"
+            }
+        }
+        val segments = HlsAdAnalyzer.parseTimelineSegments(playlist, baseUrl)
+        assertFalse(HlsAdAnalyzer.analyze(playlist, baseUrl).hasAd)
+        assertEquals(listOf(7, 21), HlsAdAnalyzer.hiddenProbeIndices(segments, 4))
+        assertEquals(listOf(7), HlsAdAnalyzer.hiddenProbeIndices(segments, 1))
+        assertTrue(HlsAdAnalyzer.hiddenProbeIndices(segments, 0).isEmpty())
+    }
+
+    @Test
+    fun uniform_playlist_uses_sparse_interior_probes_only_on_long_vod() {
+        val segments = HlsAdAnalyzer.parseTimelineSegments(episode(), baseUrl)
+        assertEquals(listOf(20, 10, 30), HlsAdAnalyzer.hiddenProbeIndices(segments, 3))
+        assertEquals(4, HlsAdAnalyzer.hiddenProbeIndices(segments, 100).size)
+        assertTrue(HlsAdAnalyzer.hiddenProbeIndices(segments.take(8), 3).isEmpty())
+    }
+
+    @Test
+    fun hidden_probes_do_not_spend_their_budget_on_a_known_candidate() {
+        val playlist = episode { if (it in 19..21) "ad_$it.ts" else "s$it.ts" }
+        val segments = HlsAdAnalyzer.parseTimelineSegments(playlist, baseUrl)
+        val ranges = HlsAdAnalyzer.analyze(playlist, baseUrl).suspectedAdRanges
+        assertEquals(AdConfidence.HIGH, ranges.single().confidence)
+        assertEquals(listOf(10, 30), HlsAdAnalyzer.hiddenProbeIndices(segments, 2, ranges))
+    }
+
+    @Test
+    fun do_not_freeze_live_streams_or_rewrite_incomplete_and_unsupported_playlists() {
+        val vod = episode()
+        assertTrue(HlsAdAnalyzer.isVodPlaylist(vod))
+        for (playlist in listOf(
+            vod.substringBefore("#EXT-X-ENDLIST"),
+            vod.replaceFirst("#EXTINF:6,", "#EXTINF:NaN,"),
+            vod.replaceFirst("#EXTINF:6,", ""),
+            vod.replaceFirst("#EXT-X-ENDLIST", "#EXTINF:6,\n#EXT-X-ENDLIST"),
+            vod.replaceFirst("s2.ts", "#EXT-X-MAP:URI=\"changed.mp4\"\ns2.ts"),
+            vod.replaceFirst("s2.ts", "#EXT-X-BYTERANGE:512\ns2.ts"),
+            vod.replaceFirst("s2.ts", "#EXT-X-BYTERANGE:512@1024\ns2.ts"),
+            vod.replaceFirst("s2.ts", "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\ns2.ts"),
+        )) {
+            assertFalse(HlsAdAnalyzer.isVodPlaylist(playlist))
+            assertEquals(playlist, HlsAdAnalyzer.stripSegments(playlist, baseUrl, setOf(2)).playlist)
+        }
+    }
+
     @Test
     fun clean_m3u8_reports_no_ad() {
         val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n")

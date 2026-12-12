@@ -101,6 +101,7 @@ class PlayerController(
     override fun load(url: String, startMs: Long, playWhenReady: Boolean) {
         error = null
         hasStarted = false
+        durationMs = 0L
         exo.setMediaItem(MediaItem.fromUri(url))
         exo.prepare()
         if (startMs > 0) exo.seekTo(startMs)

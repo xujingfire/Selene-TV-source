@@ -2,6 +2,7 @@ package com.aitv.app.screen.player
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import com.aitv.app.data.Repositories
@@ -14,8 +15,23 @@ import com.aitv.app.model.SearchResult
 class PlayProgressReporter {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var latestWrite: Job? = null
+    private val retired = mutableSetOf<Pair<String, String>>()
     private var lastSavedPositionMs = -1L
     private var lastSaveAtMs = 0L
+
+    // 主线程按顺序提交写入，后台依次执行，避免上一集的慢保存覆盖新进度或在换源删除后重新出现。
+    private fun enqueue(write: () -> Unit) {
+        val previous = latestWrite
+        latestWrite = scope.launch {
+            previous?.join()
+            try {
+                write()
+            } catch (_: Exception) {
+                // 进度保存失败不打断播放
+            }
+        }
+    }
 
     fun save(
         source: SearchResult,
@@ -30,13 +46,17 @@ class PlayProgressReporter {
         lastSavedPositionMs = positionMs
         lastSaveAtMs = now
         val record = PlayProgress.buildRecord(source, title, episodeIndex, positionMs, durationMs, now)
-        scope.launch {
-            try {
-                Repositories.userData().savePlayRecord(record)
-            } catch (_: Exception) {
-                // 进度保存失败不打断播放
-            }
+        val obsolete = retired - (source.source to source.id)
+        retired.clear()
+        enqueue {
+            val repository = Repositories.userData()
+            repository.savePlayRecord(record)
+            obsolete.forEach { (name, id) -> repository.deletePlayRecord(name, id) }
         }
+    }
+
+    fun retireAfterSave(source: SearchResult) {
+        retired.add(source.source to source.id)
     }
 
     /** 切集 / 切源后调用，清空节流，使下一次保存不被 10s 窗口拦住。 */

@@ -5,6 +5,7 @@ import android.util.Log
 import coil.EventListener
 import com.aitv.app.data.local.LocalStore
 import com.aitv.app.service.AppDataService
+import com.aitv.app.service.AdFingerprintStore
 import com.aitv.app.server.LocalM3u8Server
 import com.aitv.app.server.RemoteControlServer
 import coil.ImageLoader
@@ -40,6 +41,7 @@ class AiTvApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         // 初始化 AppDataService
         AppDataService.init(this)
+        AdFingerprintStore.init(this)
         LocalStore.init(this)
 
         Log.d("AiTvApplication", "Application initialized")

@@ -33,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,6 +43,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -71,9 +73,13 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.aitv.app.screen.detail.sourceKey
+import com.aitv.app.service.AdSkipService
+import com.aitv.app.service.AdTimeline
+import com.aitv.app.service.AppDataService
 
 private const val SEEK_STEP_MS = 10_000L
 private const val AUTO_HIDE_MS = 5_000L
+private const val NEXT_EPISODE_PREFETCH_DELAY_MS = 8_000L
 // 二次返回退出的确认窗口：首按弹 toast，窗口内再按才退出
 private const val BACK_EXIT_WINDOW_MS = 2_000L
 
@@ -139,10 +145,27 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var aspectPopupOpen by remember { mutableStateOf(false) }
     LaunchedEffect(resizeMode) { controller.resizeMode = resizeMode }
 
-    // 播放状态全部来自播放器后端（VideoPlayer）
-    val isPlaying = controller.isPlaying
-    val positionMs = controller.positionMs
-    val durationMs = if (controller.durationMs > 0) controller.durationMs else launch.durationMs
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hostResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    var wasPlayingBeforePause by remember { mutableStateOf(false) }
+    val autoSkipAdEnabled = remember { AppDataService.isAutoSkipAdEnabledSync() }
+    val originalOnly = remember { mutableMapOf<EpisodeKey, AdTimeline>() }
+    val sessionPositions = remember { mutableMapOf<EpisodeKey, Long>() }
+    var activePlayback by remember { mutableStateOf<EpisodePlayback?>(null) }
+    var pendingStartMs by remember { mutableLongStateOf(launch.startPositionMs) }
+    var preparingPlaylist by remember { mutableStateOf(false) }
+    var loadEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var adSkipBannerText by remember { mutableStateOf<String?>(null) }
+    var adSkipBannerTick by remember { mutableIntStateOf(0) }
+
+    // 切集准备期间后端还指向旧集，不能用旧位置渲染新集或记进度。
+    val playback = activePlayback
+    val isPlaying = playback != null && controller.isPlaying
+    val positionMs = if (playback == null) pendingStartMs else controller.positionMs
+    val durationMs = if (playback != null && controller.durationMs > 0) controller.durationMs
+        else playback?.prepared?.timeline?.toFilteredMs(launch.durationMs) ?: launch.durationMs
     val currentSource = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
     val episodes = currentSource?.episodes ?: emptyList()
     val episodesTitles = currentSource?.episodesTitles
@@ -153,12 +176,6 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     val activeSegment = remember(segments, positionMs, durationMs) {
         com.aitv.app.service.IntroSkipService.pickActiveSegment(segments, positionMs, durationMs)
     }
-
-    val autoSkipAdEnabled = remember { com.aitv.app.service.AppDataService.isAutoSkipAdEnabledSync() }
-    var preparingPlaylist by remember { mutableStateOf(false) }
-    var loadEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var adSkipBannerText by remember { mutableStateOf<String?>(null) }
-    var adSkipBannerTick by remember { mutableIntStateOf(0) }
 
     // 弹幕（Phase 2：多源聚合，形态 C）。开关由设置项 danmakuEnabled 控制。
     // 进页/切集只并发跑 search 得命中源（danmakuMatches），弹幕正文按选中源（selectedDanmakuKey）按需拉取，
@@ -206,13 +223,18 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 统一保存入口：仅在本源成功起播过（hasStarted）时才落记录——死链/未起播不存。
     fun saveProgress(force: Boolean) {
-        if (!controller.hasStarted) return
-        val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
-        val dur = if (controller.durationMs > 0) controller.durationMs else launch.durationMs
-        src?.let { reporter.save(it, launch.title, currentEpisode, controller.positionMs, dur, force = force) }
+        val loaded = activePlayback ?: return
+        val progress = loaded.originalProgress(
+            EpisodeKey(currentSourceKey, currentEpisode), controller.hasStarted,
+            controller.positionMs, controller.durationMs, launch.durationMs,
+        ) ?: return
+        val src = launch.sources.firstOrNull { sourceKey(it) == loaded.key.sourceKey } ?: return
+        sessionPositions[loaded.key] = progress.positionMs
+        reporter.save(src, launch.title, loaded.key.index, progress.positionMs, progress.durationMs, force = force)
     }
 
     fun togglePlay() {
+        if (activePlayback == null) return
         // 即将从「播放」切到「暂停」时强制保存一次（spec：暂停为保存时机）
         if (controller.isPlaying) saveProgress(force = true)
         controller.togglePlay(); flashTick++; wake()
@@ -264,7 +286,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     val stopSpeedTest: () -> Unit = { speedTestJob?.cancel() }
 
     // 该 source+id 的播放记录（用于逐集续看：记录的 index 与目标集吻合时恢复其位置）
-    var sourceRecord by remember { mutableStateOf<com.aitv.app.model.PlayRecord?>(null) }
+    var sourceRecord by remember(currentSourceKey) { mutableStateOf<com.aitv.app.model.PlayRecord?>(null) }
     LaunchedEffect(currentSourceKey) {
         val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
         sourceRecord = if (src != null) {
@@ -278,35 +300,54 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 目标集的续看起点（毫秒）：记录 index 命中该集才用，否则 0
     fun resumeForEpisode(index: Int): Long {
+        sessionPositions[EpisodeKey(currentSourceKey, index)]?.let { return it }
         val rec = sourceRecord ?: return 0L
         return if (rec.index - 1 == index) rec.playTime * 1000 else 0L
     }
 
-    // 载入指定集；startMs 为续播位置（切集默认 0，进入时用 launch.startPositionMs）
-    fun playEpisode(index: Int, startMs: Long) {
-        val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
-        val raw = src?.episodes?.getOrNull(index) ?: return
+    fun loadPlayback(loaded: EpisodePlayback, playWhenReady: Boolean = true) {
+        activePlayback = loaded
+        if (!hostResumed) wasPlayingBeforePause = playWhenReady
+        controller.load(loaded.prepared.playUrl, loaded.startMs, playWhenReady && hostResumed)
+    }
+
+    fun restoreOriginal(automatic: Boolean) {
+        val loaded = activePlayback ?: return
+        val original = loaded.restoreOriginal(controller.positionMs, controller.hasStarted) ?: return
+        val playWhenReady = automatic || !controller.hasStarted || controller.isPlaying || controller.isBuffering
+        originalOnly[loaded.key] = loaded.prepared.timeline
+        panelOpen = false
+        loadPlayback(original, playWhenReady)
+        adSkipBannerText = if (automatic) "过滤版播放失败，已切回原片" else "本集已恢复原片"
+        adSkipBannerTick++
+        wake()
+    }
+
+    fun playEpisode(index: Int, startMs: Long, fromAnotherSource: Boolean = false, recordedDurationMs: Long = 0L) {
+        val key = EpisodeKey(currentSourceKey, index)
+        val raw = launch.sources.firstOrNull { sourceKey(it) == key.sourceKey }?.episodes?.getOrNull(index) ?: return
+        val filter = autoSkipAdEnabled && key !in originalOnly
         loadEpisodeJob?.cancel()
+        if (activePlayback != null) controller.pause()
+        activePlayback = null
+        pendingStartMs = startMs
+        preparingPlaylist = filter
+        adSkipBannerText = null
         loadEpisodeJob = scope.launch {
-            val proxy = com.aitv.app.service.AppDataService.getM3u8ProxyUrl()
-            val rawPlayUrl = PlayProgress.buildPlayUrl(raw, proxy)
-            val prepared = if (autoSkipAdEnabled) {
-                preparingPlaylist = true
-                try {
-                    runCatching {
-                        com.aitv.app.service.AdSkipService.prepareAdFreePlayUrl(rawPlayUrl)
-                    }.getOrNull()
-                } finally {
-                    preparingPlaylist = false
-                }
-            } else {
-                null
-            }
-            val finalUrl = prepared?.playUrl ?: rawPlayUrl
-            controller.load(finalUrl, startMs)
-            if (prepared != null && prepared.removedSegmentCount > 0) {
+            val loaded = EpisodePlayback.prepare(
+                key = key,
+                originalUrl = PlayProgress.buildPlayUrl(raw, AppDataService.getM3u8ProxyUrl()),
+                startMs = startMs,
+                fromAnotherSource = fromAnotherSource,
+                recordedDurationMs = recordedDurationMs,
+                filter = if (filter) AdSkipService::prepareAdFreePlayUrl else null,
+            )
+            preparingPlaylist = false
+            loadPlayback(loaded)
+            if (loaded.canRestore) {
+                val prepared = loaded.prepared
                 val sec = ((prepared.removedDurationMs + 500L) / 1000L).coerceAtLeast(1L)
-                adSkipBannerText = "已精准过滤 ${prepared.removedRangeCount} 段中插广告 (共 ${sec}s)"
+                adSkipBannerText = "已过滤 ${prepared.removedRangeCount} 段疑似广告（${sec} 秒）· 按 ↓ 打开菜单可恢复原片"
                 adSkipBannerTick++
             }
         }
@@ -336,7 +377,25 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 首帧载入起播集（带进入时的续看位置）
     LaunchedEffect(Unit) {
-        playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0))
+        playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0), recordedDurationMs = launch.durationMs)
+    }
+
+    // 连续稳定播放后仅预分析同源下一集；暂停、缓冲、切集、退后台或离开页面都会取消。
+    val stablePlayback = hostResumed && isPlaying && controller.hasStarted &&
+        !controller.isBuffering && controller.error == null
+    val nextRawUrl = if (autoSkipAdEnabled && EpisodeKey(currentSourceKey, currentEpisode + 1) !in originalOnly)
+        episodes.getOrNull(currentEpisode + 1) else null
+    LaunchedEffect(playback, stablePlayback, nextRawUrl) {
+        if (playback == null || !stablePlayback || nextRawUrl.isNullOrBlank()) return@LaunchedEffect
+        kotlinx.coroutines.delay(NEXT_EPISODE_PREFETCH_DELAY_MS)
+        if (playback !== activePlayback || !controller.isPlaying || controller.isBuffering) return@LaunchedEffect
+        try {
+            AdSkipService.prefetch(PlayProgress.buildPlayUrl(nextRawUrl, AppDataService.getM3u8ProxyUrl()))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 预分析失败时仍可在正式切集时重新准备。
+        }
     }
 
     // 周期把播放器后端位置同步到 State
@@ -463,14 +522,19 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     }
 
     // 播放自然结束 → 自动下一集（最后一集则停止）
-    DisposableEffect(currentEpisode, currentSourceKey, hasNext) {
-        controller.onEnded = { if (hasNext) goNext() }
+    DisposableEffect(playback, hasNext) {
+        controller.onEnded = {
+            if (playback != null && playback === activePlayback && hasNext && controller.hasStarted && controller.error == null) goNext()
+        }
         onDispose { controller.onEnded = {} }
     }
 
-    // 播放出错：唤出换源面板让用户改选其他源
-    LaunchedEffect(controller.error) {
-        if (controller.error != null) {
+    // 每个过滤版只回退一次。原片仍然失败才提示换源，两次错误码相同也能处理。
+    LaunchedEffect(playback, controller.error) {
+        if (playback == null || playback !== activePlayback || controller.error == null) return@LaunchedEffect
+        if (playback.canRestore) {
+            restoreOriginal(automatic = true)
+        } else {
             controlsVisible = true
             panelTab = PanelTab.Sources
             panelOpen = true
@@ -478,24 +542,24 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     }
 
     // App 退到后台：记录播放态 + 强制保存 + 暂停播放器与表面；回前台：重绑 TextureView、刷新首帧并恢复播放与控制条
-    var wasPlayingBeforePause by remember { mutableStateOf(false) }
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    wasPlayingBeforePause = controller.isPlaying
+                    hostResumed = false
+                    wasPlayingBeforePause = activePlayback != null && controller.isPlaying
                     saveProgress(force = true)
                     controller.onHostPause()
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    hostResumed = true
                     controller.onHostResume()
                     dialogView.post {
                         dialogView.requestLayout()
                         dialogView.invalidate()
                     }
                     wake()
-                    if (wasPlayingBeforePause) {
+                    if (wasPlayingBeforePause && activePlayback != null) {
                         wasPlayingBeforePause = false
                         if (!controller.isPlaying) controller.togglePlay()
                     }
@@ -715,7 +779,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
         // 仅「载入新内容」（首播/切集/切源，hasStarted=false）时盖全屏月牙；
         // 拖进度/同片重缓冲（hasStarted=true）不遮挡画面，让用户看着原画面 seek。
-        if ((controller.isBuffering || preparingPlaylist) && !controller.hasStarted) {
+        if (preparingPlaylist || (controller.isBuffering && !controller.hasStarted && controller.error == null)) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -743,14 +807,14 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     )
                 }
             }
-        } else if (controller.isBuffering) {
+        } else if (controller.isBuffering && controller.error == null) {
             // 拖进度 / 同片重缓冲（已起播）：仅居中一个轻量小月牙，不压暗、不遮挡画面，
             // 让用户看着原画面 seek，同时有「正在加载」的明确反馈。
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 com.aitv.app.ui.MoonSpinner(size = 52.dp)
             }
         }
-        if (controller.error != null) {
+        if (controller.error != null && playback != null && !playback.canRestore) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -949,7 +1013,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         durationMs = durationMs,
                         controlsVisible = controlsVisible,
                         adRanges = emptyList(),
-                        onSeek = { controller.seekTo(it); wake() },
+                        onSeek = { if (activePlayback != null) controller.seekTo(it); wake() },
                         onToggle = { togglePlay() },
                         onWake = { wake() },
                         onOpenPanel = { openPanel() },
@@ -994,7 +1058,8 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(text = "详情 · 选集 · 换源", color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
+                            val hint = if (playback?.canRestore == true) "详情 · 选集 · 换源 · 恢复原片" else "详情 · 选集 · 换源"
+                            Text(text = hint, color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
                         }
                     }
                 }
@@ -1058,36 +1123,43 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     tab = panelTab,
                     onTabChange = { panelTab = it },
                     onNextEpisode = { goNext() },
+                    onRestoreOriginal = if (playback?.canRestore == true) {
+                        { if (activePlayback === playback) restoreOriginal(automatic = false) }
+                    } else null,
                     onPickEpisode = { idx ->
                         saveProgress(force = true)
                         reporter.resetThrottle()
                         currentEpisode = idx
                         panelOpen = false
-                        playEpisode(idx, resumeForEpisode(idx))
+                        val savedDuration = sourceRecord?.takeIf {
+                            it.index - 1 == idx && EpisodeKey(currentSourceKey, idx) !in sessionPositions
+                        }?.totalTime ?: 0L
+                        playEpisode(idx, resumeForEpisode(idx), recordedDurationMs = savedDuration * 1000)
                         wake()
                     },
-                    onPickSource = { key ->
+                    onPickSource = pick@{ key ->
                         if (key != currentSourceKey) {
+                            val newSrc = launch.sources.firstOrNull { sourceKey(it) == key } ?: return@pick
+                            if (newSrc.episodes.isEmpty()) return@pick
                             val oldSrc = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
-                            // 与 mobile 一致：切源删除旧源记录，避免同一内容残留多条续看（进度带到新源继续）
-                            oldSrc?.let { old ->
-                                scope.launch {
-                                    try {
-                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                            com.aitv.app.data.Repositories.userData().deletePlayRecord(old.source, old.id)
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
+                            // 新源成功保存后再删除旧源记录，避免切到死链时丢失续看进度。
+                            oldSrc?.let { reporter.retireAfterSave(it) }
                             reporter.resetThrottle()
-                            val carriedMs = controller.positionMs
-                            val newSrc = launch.sources.firstOrNull { sourceKey(it) == key }
-                            // 带进度续播：新源集数足够则保持集号与位置，否则回落到第 1 集 0 秒
-                            val newEpisode = currentEpisode.coerceIn(0, (newSrc?.episodes?.lastIndex ?: 0).coerceAtLeast(0))
-                            val startMs = if (newEpisode == currentEpisode) carriedMs else 0L
+                            val carriedMs = activePlayback?.let {
+                                if (controller.hasStarted) controller.positionMs else it.startMs
+                            } ?: pendingStartMs
+                            // 与原选择策略一致，新源集数不足时回落到其最后一集的开头。
+                            val newEpisode = currentEpisode.coerceIn(0, newSrc.episodes.lastIndex)
+                            val startMs = if (newEpisode == currentEpisode) {
+                                EpisodePlayback.transferMs(
+                                    carriedMs,
+                                    originalOnly[EpisodeKey(currentSourceKey, currentEpisode)],
+                                    originalOnly[EpisodeKey(key, newEpisode)],
+                                )
+                            } else 0L
                             currentSourceKey = key
                             currentEpisode = newEpisode
-                            playEpisode(newEpisode, startMs)
+                            playEpisode(newEpisode, startMs, fromAnotherSource = true)
                         }
                         panelOpen = false; wake()
                     },

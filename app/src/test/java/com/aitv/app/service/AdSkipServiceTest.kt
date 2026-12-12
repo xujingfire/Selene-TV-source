@@ -1,6 +1,10 @@
 package com.aitv.app.service
 
+import com.aitv.app.server.LocalM3u8Server
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import java.net.URL
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,6 +12,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AdSkipServiceTest {
+    private fun playlist(marker: String, end: Boolean = true) = buildString {
+        appendLine("#EXTM3U")
+        appendLine("#EXT-X-TARGETDURATION:6")
+        repeat(203) { i ->
+            if (marker == "break" && (i == 100 || i == 103)) appendLine("#EXT-X-DISCONTINUITY")
+            val path = if (i !in 100..102 || marker == "break") "movie/" else marker
+            appendLine("#EXTINF:6.0,")
+            appendLine("${path}s$i.ts")
+        }
+        if (end) appendLine("#EXT-X-ENDLIST")
+    }
+
+    @Test
+    fun prefetch_and_foreground_share_filtered_playlist_with_time_mapping() = runBlocking {
+        val url = LocalM3u8Server.register(playlist("ads/"))!!
+        try {
+            val requests = List(3) { async { AdSkipService.prefetch(url) } }
+            requests.awaitAll()
+            val prepared = AdSkipService.prepareAdFreePlayUrl(url)
+            assertEquals(3, prepared.removedSegmentCount)
+            assertEquals(18_000L, prepared.removedDurationMs)
+            assertEquals(618_000L, prepared.timeline.toOriginalMs(600_000L))
+            assertEquals(602_000L, prepared.timeline.toFilteredMs(620_000L))
+            assertTrue(prepared === AdSkipService.prepareAdFreePlayUrl(url))
+            val text = URL(prepared.playUrl).readText()
+            assertFalse(text.contains("ads/"))
+            assertTrue(text.contains("movie/s99.ts"))
+            assertTrue(text.contains("movie/s103.ts"))
+            LocalM3u8Server.stop()
+            assertEquals(url, AdSkipService.prepareAdFreePlayUrl(url).playUrl)
+        } finally {
+            AdSkipService.invalidate()
+            LocalM3u8Server.stop()
+        }
+    }
+
+    @Test
+    fun no_ai_preserves_same_directory_break_cdn_switch_and_live_playlist() = runBlocking {
+        try {
+            for (text in listOf(playlist("break"), playlist("https://mirror.example/movie/"),
+                playlist("gg/"), playlist("ads/", end = false))) {
+                val url = LocalM3u8Server.register(text)!!
+                val prepared = AdSkipService.prepareAdFreePlayUrl(url)
+                assertEquals(url, prepared.playUrl)
+                assertEquals(0L, prepared.removedDurationMs)
+            }
+        } finally {
+            AdSkipService.invalidate()
+            LocalM3u8Server.stop()
+        }
+    }
 
     @Test
     fun detects_direct_video_urls_and_ignores_m3u8_or_proxy_urls() {
@@ -80,54 +135,5 @@ class AdSkipServiceTest {
         AdSkipService.rearmSkippedRanges(skipped, 16_500L)
         assertFalse(r.startMs in skipped)
         assertEquals(r, AdSkipService.pickAdRangeToSkip(listOf(r), 19_500L, 120_000L, skipped))
-    }
-
-    @Test
-    fun filters_verified_ranges_with_ai_verdict_and_caps_ai_calls() = runBlocking {
-        val ranges = (0 until 10).map { i ->
-            AdTimeRange(i * 10_000L, i * 10_000L + 5_000L, "段$i")
-        }
-        var callCount = 0
-        val filtered = AdSkipService.filterVerifiedRanges(ranges) { range ->
-            callCount++
-            when (range.startMs) {
-                0L -> true     // 确认为广告 -> 保留
-                10_000L -> false // AI 判定为正片 -> 丢弃防误跳
-                else -> null   // 抽帧/网络异常 -> 降级保留
-            }
-        }
-
-        // 仅校验前 MAX_AI_VERIFY_RANGES(8) 个，第 9、10 个不调 AI 且直接保留
-        assertEquals(AdSkipService.MAX_AI_VERIFY_RANGES, callCount)
-        assertEquals(9, filtered.size)
-        assertFalse(filtered.any { it.startMs == 10_000L })
-        assertTrue(filtered.any { it.startMs == 0L })
-        assertTrue(filtered.any { it.startMs == 80_000L })
-        assertTrue(filtered.any { it.startMs == 90_000L })
-    }
-
-    @Test
-    fun refine_ad_segment_indices_trims_movie_boundary_segments_and_drops_false_positives() = runBlocking {
-        // 区间1: [10..14] 中 10 和 14 是正片，11..13 是真广告 -> 应精准收缩为 {11, 12, 13}
-        // 区间2: [30..32] 中点 31 是正片 -> 整段丢弃
-        // 区间3: [50..52] 中点抽帧失败(null) -> 保守保留 {50, 51, 52}
-        val ranges = listOf(
-            AdTimeRange(100_000L, 150_000L, "段1", startSegmentIndex = 10, endSegmentIndex = 14),
-            AdTimeRange(300_000L, 330_000L, "段2", startSegmentIndex = 30, endSegmentIndex = 32),
-            AdTimeRange(500_000L, 530_000L, "段3", startSegmentIndex = 50, endSegmentIndex = 52),
-        )
-
-        val verdicts = mapOf(
-            10 to false,
-            11 to true,
-            12 to true,
-            13 to true,
-            14 to false,
-            31 to false,
-            51 to null,
-        )
-
-        val indices = AdSkipService.refineAdSegmentIndices(ranges) { segIdx -> verdicts[segIdx] }
-        assertEquals(setOf(11, 12, 13, 50, 51, 52), indices)
     }
 }

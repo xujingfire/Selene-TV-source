@@ -59,6 +59,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,6 +121,7 @@ fun PlayerPanel(
     speedTesting: Boolean = false,
     onSpeedTest: () -> Unit = {},
     onStopSpeedTest: () -> Unit = {},
+    onRestoreOriginal: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tabs = remember(epCount, sources.size) {
@@ -135,6 +137,7 @@ fun PlayerPanel(
     val detailFocus = remember { FocusRequester() }
     val epFocus = remember { FocusRequester() }
     val srcFocus = remember { FocusRequester() }
+    val restoreFocus = remember { FocusRequester() }
     val enterContent: () -> Unit = {
         val fr = when (tab) {
             PanelTab.Detail -> detailFocus
@@ -151,6 +154,8 @@ fun PlayerPanel(
         }
     }
 
+    val compact = onRestoreOriginal != null && LocalConfiguration.current.screenWidthDp < 500
+    val sidePadding = if (compact) 16.dp else 56.dp
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -162,9 +167,9 @@ fun PlayerPanel(
                     1f to Color(0xF2000000),
                 ),
             )
-            .padding(start = 56.dp, end = 56.dp, top = 12.dp, bottom = 14.dp),
+            .padding(start = sidePadding, end = sidePadding, top = 12.dp, bottom = 14.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             tabs.forEachIndexed { index, t ->
                 PanelTabItem(
                     label = when (t) {
@@ -176,10 +181,40 @@ fun PlayerPanel(
                     upTarget = scrubberFocus,
                     isFirst = index == 0,
                     isLast = index == tabs.lastIndex,
+                    compact = compact,
+                    rightTarget = if (onRestoreOriginal != null) restoreFocus else FocusRequester.Cancel,
                     onEnterContent = enterContent,
                     onFocused = { onTabChange(t) },
                     modifier = if (t == tab) Modifier.focusRequester(activeTabFocus) else Modifier,
                 )
+            }
+            if (onRestoreOriginal != null) {
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    onClick = onRestoreOriginal,
+                    modifier = Modifier
+                        .focusRequester(restoreFocus)
+                        .focusProperties {
+                            left = activeTabFocus
+                            right = FocusRequester.Cancel
+                            up = scrubberFocus
+                            down = FocusRequester.Cancel
+                        },
+                    shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(9.dp)),
+                    colors = ClickableSurfaceDefaults.colors(
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = Color.White,
+                        focusedContainerColor = Color.White,
+                        focusedContentColor = Color(0xFF0A0A0A),
+                    ),
+                ) {
+                    Text(
+                        text = if (compact) "恢复原片" else "本集恢复原片",
+                        fontSize = 15.sp, fontWeight = FontWeight.W600,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        maxLines = 1,
+                    )
+                }
             }
         }
 
@@ -227,6 +262,8 @@ private fun PanelTabItem(
     upTarget: FocusRequester,
     isFirst: Boolean,
     isLast: Boolean,
+    compact: Boolean,
+    rightTarget: FocusRequester,
     onEnterContent: () -> Unit,
     onFocused: () -> Unit,
     modifier: Modifier = Modifier,
@@ -240,7 +277,7 @@ private fun PanelTabItem(
                 .focusProperties {
                     up = upTarget
                     if (isFirst) left = FocusRequester.Cancel
-                    if (isLast) right = FocusRequester.Cancel
+                    if (isLast) right = rightTarget
                 }
                 .onKeyEvent { e ->
                     if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionDown) { onEnterContent(); true } else false
@@ -249,7 +286,7 @@ private fun PanelTabItem(
                 .clip(RoundedCornerShape(9.dp))
                 // 焦点态 = 实心白底（全场最高对比，与内容卡白描边焦点同源）；选中但未聚焦时无底，靠下划线标记
                 .background(if (focused) Color.White else Color.Transparent)
-                .padding(horizontal = 18.dp, vertical = 8.dp),
+                .padding(horizontal = if (compact) 8.dp else 18.dp, vertical = 8.dp),
         ) {
             Text(
                 text = label,

@@ -48,6 +48,8 @@ import com.aitv.app.model.SubscriptionItem
 import com.aitv.app.screen.SubscriptionManagerDialog
 import com.aitv.app.server.RemoteControlServer
 import com.aitv.app.service.AiVisionService
+import com.aitv.app.service.AdFingerprintStore
+import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AppDataService
 import com.aitv.app.service.DoubanCacheService
 import com.aitv.app.service.SearchCacheService
@@ -205,6 +207,15 @@ fun SettingsTab(
     // AI 去广告优选配置
     var purityCheckEnabled by remember { mutableStateOf(AppDataService.isPurityCheckEnabledSync()) }
     var autoSkipAdEnabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
+    var prefetchAds by remember { mutableStateOf(AppDataService.isAdPrefetchEnabledSync()) }
+    var useFingerprints by remember { mutableStateOf(AppDataService.isAdFingerprintEnabledSync()) }
+    var probeHiddenAds by remember { mutableStateOf(AppDataService.isHiddenAdProbeEnabledSync()) }
+    var fingerprintCount by remember { mutableIntStateOf(0) }
+    var clearFingerprints by remember { mutableStateOf(false) }
+    val clearFingerprintsFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        fingerprintCount = withContext(Dispatchers.IO) { AdFingerprintStore.count() }
+    }
     var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
     var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
     var aiVisionApiKey by remember { mutableStateOf(AppDataService.getAiVisionApiKeySync()) }
@@ -435,6 +446,36 @@ fun SettingsTab(
                     },
                 )
                 SettingRow(
+                    label = "下一集广告预分析",
+                    value = if (prefetchAds) "开启" else "关闭",
+                    onClick = {
+                        prefetchAds = !prefetchAds
+                        AppDataService.saveAdPrefetchEnabled(prefetchAds)
+                    },
+                )
+                SettingRow(
+                    label = "本地广告指纹库",
+                    value = if (useFingerprints) "开启 · 已收录 ${fingerprintCount} 片" else "关闭",
+                    onClick = {
+                        useFingerprints = !useFingerprints
+                        AppDataService.saveAdFingerprintEnabled(useFingerprints)
+                    },
+                )
+                SettingRow(
+                    label = "隐藏广告抽查",
+                    value = if (probeHiddenAds) "开启" else "关闭",
+                    onClick = {
+                        probeHiddenAds = !probeHiddenAds
+                        AppDataService.saveHiddenAdProbeEnabled(probeHiddenAds)
+                    },
+                )
+                Text(
+                    text = "开启自动跳过后生效。配置 AI 后，复核会向所选接口发送低清截图，预分析和隐藏广告抽查可能增加流量及调用费用。指纹库只在本机保存特征。",
+                    fontSize = 12.sp,
+                    color = Color.LightGray,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+                SettingRow(
                     label = "端侧黑边水印检测",
                     value = if (frameWatermarkCheckEnabled) "开启" else "关闭",
                     onClick = {
@@ -482,6 +523,12 @@ fun SettingsTab(
 
                 // —— 缓存 ——
                 SectionLabel("缓存")
+                SettingRow(
+                    label = "清空本地广告指纹库",
+                    accent = RowAccent.Orange,
+                    onClick = { clearFingerprints = true },
+                    modifier = Modifier.focusRequester(clearFingerprintsFocus),
+                )
                 SettingRow(
                     label = "清空豆瓣缓存",
                     accent = RowAccent.Orange,
@@ -906,6 +953,29 @@ fun SettingsTab(
                 coroutineScope.launch {
                     com.aitv.app.service.DanmakuService.clearCache(context)
                     com.aitv.app.ui.MoonToast.show("弹幕缓存已清空")
+                }
+                onClose()
+            },
+            onDismiss = onClose,
+            confirmText = "清空",
+            confirmDestructive = true,
+            focusConfirm = false,
+        )
+    }
+
+    AnimatedSelectDialog(
+        visible = clearFingerprints,
+        onDismiss = { clearFingerprints = false },
+        onClosed = { clearFingerprintsFocus.requestFocus() },
+    ) { onClose ->
+        ConfirmDialogContent(
+            title = "清空本地广告指纹库",
+            message = "已收录的广告需要重新识别。确定清空吗？",
+            onConfirm = {
+                coroutineScope.launch {
+                    AdSkipService.clearFingerprints()
+                    fingerprintCount = 0
+                    com.aitv.app.ui.MoonToast.show("本地广告指纹库已清空")
                 }
                 onClose()
             },
