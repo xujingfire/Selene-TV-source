@@ -87,4 +87,40 @@ object UpdateLogic {
         if (now < postponedUntil) return false
         return true
     }
+
+    /**
+     * 按前缀代理格式拼接 GitHub 加速 URL（如 `https://gh.example.com/https://github.com/...`）。
+     * [proxyBase] 为空时原样返回 [targetUrl]；未带协议时自动补 `https://`。
+     */
+    fun buildProxyUrl(targetUrl: String, proxyBase: String): String {
+        val rawProxy = proxyBase.trim().trimEnd('/')
+        if (rawProxy.isEmpty()) return targetUrl
+        val normalizedProxy = if (rawProxy.startsWith("http://", ignoreCase = true) ||
+            rawProxy.startsWith("https://", ignoreCase = true)
+        ) {
+            rawProxy
+        } else {
+            "https://$rawProxy"
+        }
+        if (targetUrl.startsWith("$normalizedProxy/", ignoreCase = true)) {
+            return targetUrl
+        }
+        return "$normalizedProxy/$targetUrl"
+    }
+
+    /**
+     * 构造请求候选 URL 列表：若配置了加速地址则「加速地址优先、官方直连回退」，未配置则仅直连。
+     */
+    fun buildUrlCandidates(targetUrl: String, proxyBase: String): List<String> {
+        val proxied = buildProxyUrl(targetUrl, proxyBase)
+        return if (proxied != targetUrl) listOf(proxied, targetUrl) else listOf(targetUrl)
+    }
+
+    /** 校验是否为合法 APK/ZIP 文件头（魔数 `PK\x03\x04`），防止代理返回 HTML 错误页被误当成 APK。 */
+    fun isValidApkHeader(bytes: ByteArray, length: Int = bytes.size): Boolean =
+        length >= 4 &&
+            bytes[0] == 0x50.toByte() &&
+            bytes[1] == 0x4B.toByte() &&
+            bytes[2] == 0x03.toByte() &&
+            bytes[3] == 0x04.toByte()
 }

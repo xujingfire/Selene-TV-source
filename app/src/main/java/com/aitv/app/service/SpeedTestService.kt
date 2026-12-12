@@ -79,7 +79,7 @@ object SpeedTestService {
     /**
      * 并发测速全部源。每个源测完（成功或失败）立即通过 [onResult] 回调，便于 UI 实时出分。
      * 基础测速完成后，若开启了端侧水印检测或配置了 AI 视觉 API，会对排名前 [VISUAL_TOP_K] 的
-     * [SourcePurity.CLEAN] 源做二次视觉复核并实时回写降权。
+     * [SourcePurity.CLEAN] 源做二次视觉复核并更新纯净度角标（仅作参考，不影响画质与速度排序）。
      */
     suspend fun testAll(
         sources: List<SearchResult>,
@@ -260,17 +260,10 @@ object SpeedTestService {
         )
     }
 
-    /** 综合分：分辨率 50% + 速度 50% + 纯净度加权（>= 0）。失败源记 0。 */
+    /** 综合分：按分辨率 50% + 速度 50% 排序（>= 0），广告标签仅作展示参考、不降权高速源。失败源记 0。 */
     fun score(s: SourceSpeed, maxSpeed: Double): Double {
         if (s.state != SpeedTestState.DONE) return 0.0
-        val base = qualityScore(s.widthPx) * 0.5 + speedScore(s.speedKbps, maxSpeed) * 0.5
-        val purityBonus = when (s.purity) {
-            SourcePurity.CLEAN -> 20.0
-            SourcePurity.SUSPECTED_AD -> -15.0
-            SourcePurity.HAS_AD -> -35.0
-            SourcePurity.UNKNOWN -> 0.0
-        }
-        return (base + purityBonus).coerceAtLeast(0.0)
+        return (qualityScore(s.widthPx) * 0.5 + speedScore(s.speedKbps, maxSpeed) * 0.5).coerceAtLeast(0.0)
     }
 
     /** 排序键:DONE=score(>=0)、TESTING/null=-1、FAILED=-2。详情页/播放页统一重排用。 */

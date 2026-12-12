@@ -180,6 +180,9 @@ fun SettingsTab(
     val clearDanmakuCacheFocusRequester = remember { FocusRequester() }
 
     // 手动检查更新状态
+    var githubProxyUrl by remember { mutableStateOf(AppDataService.getGithubProxyUrlSync()) }
+    var showGithubProxyDialog by remember { mutableStateOf(false) }
+    val githubProxyFocusRequester = remember { FocusRequester() }
     var manualUpdateInfo by remember { mutableStateOf<com.aitv.app.model.UpdateInfo?>(null) }
     var showManualUpdateDialog by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -504,6 +507,12 @@ fun SettingsTab(
                 // —— 关于 ——
                 SectionLabel("关于")
                 SettingRow(
+                    label = "GitHub 加速地址",
+                    value = githubProxyUrl.ifEmpty { "未设置" },
+                    onClick = { showGithubProxyDialog = true },
+                    modifier = Modifier.focusRequester(githubProxyFocusRequester),
+                )
+                SettingRow(
                     label = "检查更新",
                     value = if (checkingUpdate) "检查中…" else null,
                     showDivider = false,
@@ -740,6 +749,28 @@ fun SettingsTab(
                 coroutineScope.launch {
                     AppDataService.saveM3u8ProxyUrl(value)
                     m3u8ProxyUrl = value
+                }
+                onClose()
+            },
+            onDismiss = onClose
+        )
+    }
+
+    // GitHub 加速地址输入弹框
+    AnimatedSelectDialog(
+        visible = showGithubProxyDialog,
+        onDismiss = { showGithubProxyDialog = false },
+        onClosed = { runCatching { githubProxyFocusRequester.requestFocus() } }
+    ) { onClose ->
+        TextInputDialogContent(
+            title = "GitHub 加速地址",
+            placeholder = "留空直连，例如 https://gh.example.com",
+            initialValue = githubProxyUrl,
+            onConfirm = { value ->
+                val clean = value.trim().trimEnd('/')
+                coroutineScope.launch {
+                    AppDataService.saveGithubProxyUrl(clean)
+                    githubProxyUrl = clean
                 }
                 onClose()
             },

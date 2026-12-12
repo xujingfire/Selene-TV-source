@@ -50,6 +50,7 @@ object AppDataService {
     private const val KEY_AI_VISION_API_KEY = "ai_vision_api_key"
     private const val KEY_AI_VISION_MODEL = "ai_vision_model"
     private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
+    private const val KEY_GITHUB_PROXY_URL = "github_proxy_url"
 
     private lateinit var prefs: SharedPreferences
 
@@ -104,6 +105,9 @@ object AppDataService {
     private var autoSkipAdEnabledCache: Boolean = true
 
     @Volatile
+    private var githubProxyUrlCache: String = ""
+
+    @Volatile
     private var appCacheDir: java.io.File? = null
 
     /**
@@ -156,6 +160,7 @@ object AppDataService {
         aiVisionApiKeyCache = prefs.getString(KEY_AI_VISION_API_KEY, "") ?: ""
         aiVisionModelCache = prefs.getString(KEY_AI_VISION_MODEL, "") ?: ""
         autoSkipAdEnabledCache = prefs.getBoolean(KEY_AUTO_SKIP_AD_ENABLED, true)
+        githubProxyUrlCache = prefs.getString(KEY_GITHUB_PROXY_URL, "") ?: ""
         // 每次启动生成新的 session token
         generateSessionToken()
     }
@@ -580,6 +585,20 @@ object AppDataService {
     suspend fun getM3u8ProxyUrl(): String = withContext(Dispatchers.IO) {
         prefs.getString(KEY_M3U8_PROXY_URL, "") ?: ""
     }
+
+    /**
+     * 保存 GitHub 更新加速前缀地址（留空直连官方 GitHub）
+     */
+    suspend fun saveGithubProxyUrl(url: String) = withContext(Dispatchers.IO) {
+        val clean = url.trim().trimEnd('/')
+        githubProxyUrlCache = clean
+        prefs.edit().putString(KEY_GITHUB_PROXY_URL, clean).apply()
+    }
+
+    /**
+     * 同步获取 GitHub 更新加速前缀地址（未配置返回空串）
+     */
+    fun getGithubProxyUrlSync(): String = githubProxyUrlCache
 
     /**
      * 保存 TMDB API Key

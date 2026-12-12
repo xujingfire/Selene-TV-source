@@ -123,4 +123,32 @@ class UpdateLogicTest {
             UpdateLogic.selectAsset(listOf("armeabi-v7a"), workflowAssets),
         )
     }
+
+    @Test
+    fun buildsProxyUrlAndCandidatesWithFallback() {
+        val target = "https://github.com/owner/repo/releases/download/v1.0.4/app-arm64-v8a-release.apk"
+        assertEquals(target, UpdateLogic.buildProxyUrl(target, ""))
+        assertEquals(target, UpdateLogic.buildProxyUrl(target, "   "))
+        assertEquals(listOf(target), UpdateLogic.buildUrlCandidates(target, ""))
+
+        assertEquals(
+            "https://gh.example.com/$target",
+            UpdateLogic.buildProxyUrl(target, "https://gh.example.com/"),
+        )
+        assertEquals(
+            "https://gh.example.com/$target",
+            UpdateLogic.buildProxyUrl(target, "gh.example.com"),
+        )
+        assertEquals(
+            listOf("https://gh.example.com/$target", target),
+            UpdateLogic.buildUrlCandidates(target, "https://gh.example.com"),
+        )
+    }
+
+    @Test
+    fun validatesApkZipMagicHeader() {
+        assertTrue(UpdateLogic.isValidApkHeader(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14)))
+        assertFalse(UpdateLogic.isValidApkHeader("<html>403</html>".toByteArray()))
+        assertFalse(UpdateLogic.isValidApkHeader(byteArrayOf(0x50, 0x4B, 0x03)))
+    }
 }

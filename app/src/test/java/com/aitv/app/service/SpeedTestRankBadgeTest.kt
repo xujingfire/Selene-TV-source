@@ -45,29 +45,29 @@ class SpeedTestRankBadgeTest {
     }
 
     @Test
-    fun clean_source_outranks_same_speed_ad_source() {
-        val clean = SourceSpeed(
+    fun faster_ad_source_outranks_slower_clean_source() {
+        val slowClean = SourceSpeed(
             state = SpeedTestState.DONE,
             widthPx = 1920,
-            speedKbps = 1500.0,
+            speedKbps = 500.0,
             purity = SourcePurity.CLEAN,
         )
-        val hasAd = SourceSpeed(
+        val fastHasAd = SourceSpeed(
             state = SpeedTestState.DONE,
             widthPx = 1920,
-            speedKbps = 1500.0,
+            speedKbps = 2000.0,
             purity = SourcePurity.HAS_AD,
             adSegmentCount = 2,
         )
-        val suspected = SourceSpeed(
+        val sameSpeedAd = SourceSpeed(
             state = SpeedTestState.DONE,
             widthPx = 1920,
-            speedKbps = 1500.0,
-            purity = SourcePurity.SUSPECTED_AD,
+            speedKbps = 500.0,
+            purity = SourcePurity.HAS_AD,
+            adSegmentCount = 2,
         )
-        assertTrue(SpeedTestService.rank(clean, 2000.0) > SpeedTestService.rank(suspected, 2000.0))
-        assertTrue(SpeedTestService.rank(suspected, 2000.0) > SpeedTestService.rank(hasAd, 2000.0))
-        assertTrue(SpeedTestService.rank(hasAd, 2000.0) >= 0.0)
+        assertTrue(SpeedTestService.rank(fastHasAd, 2000.0) > SpeedTestService.rank(slowClean, 2000.0))
+        assertEquals(SpeedTestService.rank(slowClean, 2000.0), SpeedTestService.rank(sameSpeedAd, 2000.0), 0.0001)
     }
 
     @Test
