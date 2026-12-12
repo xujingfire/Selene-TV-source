@@ -7,6 +7,15 @@ data class AdTimeRange(
     val startMs: Long,
     val endMs: Long,
     val reason: String,
+    val startSegmentIndex: Int = -1,
+    val endSegmentIndex: Int = -1,
+)
+
+data class HlsStripResult(
+    val playlist: String,
+    val removedSegmentCount: Int,
+    val removedRangeCount: Int,
+    val removedDurationMs: Long,
 )
 
 data class HlsTimelineSegment(
@@ -67,6 +76,55 @@ object HlsAdAnalyzer {
     )
 
     /**
+     * 若 [masterM3u8] 为含独立音频/字幕轨道引用的 Master Playlist（`#EXT-X-MEDIA` 含 `URI=`），
+     * 返回 true，调用方应放弃压平为单媒体列表，避免丢失独立音轨。
+     */
+    fun hasExternalMediaTracks(masterM3u8: String): Boolean {
+        for (raw in masterM3u8.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) &&
+                line.contains("URI=", ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 若 [masterM3u8] 为 Master Playlist（含 `#EXT-X-STREAM-INF`），提取最高码率（`BANDWIDTH` 最大，
+     * 缺省按首条）媒体播放列表的绝对 URL；否则返回 null。
+     */
+    fun extractBestVariantUrl(masterM3u8: String, baseUrl: String): String? {
+        var expectVariantUrl = false
+        var currentBandwidth = -1L
+        var bestBandwidth = -1L
+        var bestUrl: String? = null
+        var firstUrl: String? = null
+        for (raw in masterM3u8.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                expectVariantUrl = true
+                currentBandwidth = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                continue
+            }
+            if (expectVariantUrl && !line.startsWith("#")) {
+                val resolved = resolveUrl(line, baseUrl)
+                if (firstUrl == null) firstUrl = resolved
+                if (currentBandwidth > bestBandwidth) {
+                    bestBandwidth = currentBandwidth
+                    bestUrl = resolved
+                }
+                expectVariantUrl = false
+                currentBandwidth = -1L
+            }
+        }
+        return bestUrl ?: firstUrl
+    }
+
+    /**
      * 若 [masterM3u8] 为 Master Playlist（含 `#EXT-X-STREAM-INF`），提取第一条媒体播放列表的绝对 URL；
      * 否则返回 null。
      */
@@ -96,7 +154,7 @@ object HlsAdAnalyzer {
         val result = mutableListOf<HlsTimelineSegment>()
         var pendingDuration = 0.0
         var hasPendingInf = false
-        var cursorMs = 0L
+        var cursorUs = 0L
         var nextSequence = 0L
         var seenSegment = false
         var keyMethod = HlsDecryptor.Method.NONE
@@ -130,20 +188,22 @@ object HlsAdAnalyzer {
                     seenSegment = true
                     val absUrl = resolveUrl(line, baseUrl)
                     val dur = if (hasPendingInf) pendingDuration else 0.0
-                    val durMs = (dur * 1000.0).roundToLong()
+                    val durUs = (dur * 1_000_000.0).roundToLong()
+                    val startMs = cursorUs / 1000L
+                    cursorUs += durUs
+                    val endMs = cursorUs / 1000L
                     result.add(
                         HlsTimelineSegment(
                             index = result.size,
                             sequence = nextSequence++,
                             url = absUrl,
-                            startMs = cursorMs,
-                            endMs = cursorMs + durMs,
+                            startMs = startMs,
+                            endMs = endMs,
                             keyMethod = keyMethod,
                             keyUri = keyUri,
                             ivHex = ivHex,
                         ),
                     )
-                    cursorMs += durMs
                     pendingDuration = 0.0
                     hasPendingInf = false
                 }
@@ -185,21 +245,18 @@ object HlsAdAnalyzer {
         var hasPendingInf = false
         var groupId = 0
         var discontinuityCount = 0
-        var cursorMs = 0L
+        var cursorUs = 0L
 
         for (raw in m3u8Content.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
-                    val durStr = line.removePrefix("#EXTINF:")
-                        .substringAfter(":", line.removePrefix("#EXTINF:"))
-                        .substringBefore(",")
-                        .trim()
+                    val durStr = line.substringAfter(":").substringBefore(",").trim()
                     pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
                     hasPendingInf = true
                 }
-                line.startsWith("#EXT-X-DISCONTINUITY", ignoreCase = true) -> {
+                line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true) -> {
                     discontinuityCount++
                     if (segments.isNotEmpty()) {
                         groupId++
@@ -209,7 +266,10 @@ object HlsAdAnalyzer {
                     val absUrl = resolveUrl(line, baseUrl)
                     val (host, dir) = parseHostAndDir(absUrl)
                     val dur = if (hasPendingInf) pendingDuration else 0.0
-                    val durMs = (dur * 1000.0).roundToLong()
+                    val durUs = (dur * 1_000_000.0).roundToLong()
+                    val startMs = cursorUs / 1000L
+                    cursorUs += durUs
+                    val endMs = cursorUs / 1000L
                     val lowerUrl = absUrl.lowercase()
                     segments.add(
                         SegmentInfo(
@@ -218,13 +278,12 @@ object HlsAdAnalyzer {
                             host = host,
                             dirPrefix = dir,
                             durationSec = dur,
-                            startMs = cursorMs,
-                            endMs = cursorMs + durMs,
+                            startMs = startMs,
+                            endMs = endMs,
                             groupId = groupId,
                             hasAdKeyword = AD_KEYWORDS.any { lowerUrl.contains(it) },
                         )
                     )
-                    cursorMs += durMs
                     pendingDuration = 0.0
                     hasPendingInf = false
                 }
@@ -369,6 +428,8 @@ object HlsAdAnalyzer {
                         startMs = segments[rangeStartIdx].startMs,
                         endMs = segments[rangePrevIdx].endMs,
                         reason = currentReason,
+                        startSegmentIndex = rangeStartIdx,
+                        endSegmentIndex = rangePrevIdx,
                     )
                 )
                 rangeStartIdx = curIdx
@@ -381,6 +442,8 @@ object HlsAdAnalyzer {
                 startMs = segments[rangeStartIdx].startMs,
                 endMs = segments[rangePrevIdx].endMs,
                 reason = currentReason,
+                startSegmentIndex = rangeStartIdx,
+                endSegmentIndex = rangePrevIdx,
             )
         )
 
@@ -400,6 +463,235 @@ object HlsAdAnalyzer {
             adDurationSec = adDuration,
             reasons = summary,
         )
+    }
+
+    /**
+     * 按分片下标精确剔除 m3u8 媒体播放列表中的广告切片，返回可直接播放的干净播放列表。
+     *
+     * 关键保障：
+     * - 所有分片 URL、`#EXT-X-KEY` URI、`#EXT-X-MAP` URI 统一解析为绝对地址，便于本地代理服务回传。
+     * - 剔除位置自动补齐单个 `#EXT-X-DISCONTINUITY`（若位于片头则不补），确保 ExoPlayer/MPV 接缝处时钟平滑衔接。
+     * - 加密流（AES-128）若原播放列表未写显式 `IV=`，剔除片段后自动为后续分片补全原始媒体序号对应的显式 128-bit `IV=0x...`，防止序列号错位导致解密花屏/失败。
+     * - 遇到 `SAMPLE-AES` 或无 `@offset` 的相对 `#EXT-X-BYTERANGE` 时安全放弃剔除，原样返回。
+     */
+    fun stripSegments(
+        m3u8Content: String,
+        baseUrl: String,
+        removeIndices: Set<Int>,
+    ): HlsStripResult {
+        if (m3u8Content.isBlank() || removeIndices.isEmpty() ||
+            m3u8Content.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+        ) {
+            return HlsStripResult(m3u8Content, 0, 0, 0L)
+        }
+
+        data class KeyState(
+            val method: HlsDecryptor.Method = HlsDecryptor.Method.NONE,
+            val uri: String? = null,
+            val explicitIv: String? = null,
+        )
+
+        data class RawSegment(
+            val index: Int,
+            val sequence: Long,
+            val url: String,
+            val durationSec: Double,
+            val extinfLine: String,
+            val byterangeLine: String?,
+            val hadDiscontinuityBefore: Boolean,
+            val keyState: KeyState,
+            val extraTags: List<String>,
+        )
+
+        val headerLines = mutableListOf<String>()
+        val segments = mutableListOf<RawSegment>()
+        var hasEndList = false
+        var mediaSequence = 0L
+        var seenSegment = false
+        var pendingExtinfLine: String? = null
+        var pendingDuration = 0.0
+        var pendingByterange: String? = null
+        var pendingDiscontinuity = false
+        var pendingExtraTags = mutableListOf<String>()
+        var currentKey = KeyState()
+
+        for (raw in m3u8Content.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.equals("#EXT-X-ENDLIST", ignoreCase = true) -> {
+                    hasEndList = true
+                }
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
+                    if (!seenSegment) {
+                        mediaSequence = line.substringAfter(":").trim().toLongOrNull() ?: 0L
+                        headerLines.add(line)
+                    }
+                }
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                    val normalized = "#EXT-X-KEY:" + line.substringAfter(":")
+                    val parsed = HlsDecryptor.parseKeyTag(normalized, baseUrl)
+                    if (parsed != null) {
+                        if (parsed.method == HlsDecryptor.Method.UNSUPPORTED) {
+                            return HlsStripResult(m3u8Content, 0, 0, 0L)
+                        }
+                        currentKey = KeyState(parsed.method, parsed.keyUri, parsed.ivHex)
+                    }
+                }
+                line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true) -> {
+                    if (seenSegment) {
+                        pendingDiscontinuity = true
+                    }
+                }
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    pendingExtinfLine = line
+                    val durStr = line.substringAfter(":").substringBefore(",").trim()
+                    pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                }
+                line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
+                    // 无 @offset 的相对字节范围依赖前一片末尾偏移，剔除分片会破坏偏移，安全回退
+                    if (!line.contains("@")) {
+                        return HlsStripResult(m3u8Content, 0, 0, 0L)
+                    }
+                    pendingByterange = line
+                }
+                line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                    val rewritten = rewriteTagUri(line, baseUrl)
+                    if (!seenSegment && pendingExtinfLine == null) {
+                        headerLines.add(rewritten)
+                    } else {
+                        pendingExtraTags.add(rewritten)
+                    }
+                }
+                line.startsWith("#") -> {
+                    if (!seenSegment && pendingExtinfLine == null) {
+                        headerLines.add(line)
+                    } else {
+                        pendingExtraTags.add(line)
+                    }
+                }
+                else -> {
+                    seenSegment = true
+                    val idx = segments.size
+                    segments.add(
+                        RawSegment(
+                            index = idx,
+                            sequence = mediaSequence + idx,
+                            url = resolveUrl(line, baseUrl),
+                            durationSec = pendingDuration,
+                            extinfLine = pendingExtinfLine ?: "#EXTINF:0.0,",
+                            byterangeLine = pendingByterange,
+                            hadDiscontinuityBefore = pendingDiscontinuity,
+                            keyState = currentKey,
+                            extraTags = pendingExtraTags.toList(),
+                        ),
+                    )
+                    pendingExtinfLine = null
+                    pendingDuration = 0.0
+                    pendingByterange = null
+                    pendingDiscontinuity = false
+                    pendingExtraTags = mutableListOf()
+                }
+            }
+        }
+
+        val actualRemoved = segments.filter { it.index in removeIndices }
+        if (actualRemoved.isEmpty() || actualRemoved.size >= segments.size) {
+            return HlsStripResult(m3u8Content, 0, 0, 0L)
+        }
+
+        // 统计被剔除的连续段数量与总时长
+        var removedRangeCount = 0
+        var prevRemovedIdx = -2
+        var removedDurationUs = 0L
+        for (seg in actualRemoved) {
+            if (seg.index != prevRemovedIdx + 1) removedRangeCount++
+            prevRemovedIdx = seg.index
+            removedDurationUs += (seg.durationSec * 1_000_000.0).roundToLong()
+        }
+
+        val out = StringBuilder(m3u8Content.length)
+        if (headerLines.none { it.equals("#EXTM3U", ignoreCase = true) }) {
+            out.append("#EXTM3U\n")
+        }
+        for (h in headerLines) {
+            out.append(h).append('\n')
+        }
+
+        var emittedCount = 0
+        var skippedSinceLastKept = false
+        var lastEmittedKeyTag: String? = null
+
+        for (seg in segments) {
+            if (seg.index in removeIndices) {
+                skippedSinceLastKept = true
+                continue
+            }
+
+            if (emittedCount > 0 && (seg.hadDiscontinuityBefore || skippedSinceLastKept)) {
+                out.append("#EXT-X-DISCONTINUITY\n")
+            }
+
+            val desiredKeyTag = when (seg.keyState.method) {
+                HlsDecryptor.Method.NONE -> {
+                    if (lastEmittedKeyTag != null && lastEmittedKeyTag != "#EXT-X-KEY:METHOD=NONE") {
+                        "#EXT-X-KEY:METHOD=NONE"
+                    } else {
+                        null
+                    }
+                }
+                HlsDecryptor.Method.AES_128 -> {
+                    val uri = seg.keyState.uri
+                    if (uri == null) {
+                        null
+                    } else if (seg.keyState.explicitIv != null) {
+                        """#EXT-X-KEY:METHOD=AES-128,URI="$uri",IV=${seg.keyState.explicitIv}"""
+                    } else if (seg.sequence == mediaSequence + emittedCount) {
+                        """#EXT-X-KEY:METHOD=AES-128,URI="$uri""""
+                    } else {
+                        val ivHex = "0x" + seg.sequence.toString(16).padStart(32, '0')
+                        """#EXT-X-KEY:METHOD=AES-128,URI="$uri",IV=$ivHex"""
+                    }
+                }
+                HlsDecryptor.Method.UNSUPPORTED -> null
+            }
+            if (desiredKeyTag != null && desiredKeyTag != lastEmittedKeyTag) {
+                out.append(desiredKeyTag).append('\n')
+                lastEmittedKeyTag = desiredKeyTag
+            }
+
+            for (tag in seg.extraTags) {
+                out.append(tag).append('\n')
+            }
+            out.append(seg.extinfLine).append('\n')
+            if (seg.byterangeLine != null) {
+                out.append(seg.byterangeLine).append('\n')
+            }
+            out.append(seg.url).append('\n')
+
+            emittedCount++
+            skippedSinceLastKept = false
+        }
+
+        if (hasEndList) {
+            out.append("#EXT-X-ENDLIST\n")
+        }
+
+        return HlsStripResult(
+            playlist = out.toString(),
+            removedSegmentCount = actualRemoved.size,
+            removedRangeCount = removedRangeCount,
+            removedDurationMs = removedDurationUs / 1000L,
+        )
+    }
+
+    private fun rewriteTagUri(tagLine: String, baseUrl: String): String {
+        val regex = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+        return regex.replace(tagLine) { match ->
+            val rawUri = match.groupValues[1]
+            val resolved = resolveUrl(rawUri, baseUrl)
+            """URI="$resolved""""
+        }
     }
 
     private fun emptyReport() = HlsAdReport(

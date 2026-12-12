@@ -155,9 +155,8 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     }
 
     val autoSkipAdEnabled = remember { com.aitv.app.service.AppDataService.isAutoSkipAdEnabledSync() }
-    var adRanges by remember { mutableStateOf<List<com.aitv.app.service.AdTimeRange>>(emptyList()) }
-    val skippedAdStarts = remember(currentEpisode, currentSourceKey) { mutableSetOf<Long>() }
-    var lastAdSkipElapsedMs by remember(currentEpisode, currentSourceKey) { androidx.compose.runtime.mutableLongStateOf(0L) }
+    var preparingPlaylist by remember { mutableStateOf(false) }
+    var loadEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var adSkipBannerText by remember { mutableStateOf<String?>(null) }
     var adSkipBannerTick by remember { mutableIntStateOf(0) }
 
@@ -287,9 +286,29 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     fun playEpisode(index: Int, startMs: Long) {
         val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
         val raw = src?.episodes?.getOrNull(index) ?: return
-        scope.launch {
+        loadEpisodeJob?.cancel()
+        loadEpisodeJob = scope.launch {
             val proxy = com.aitv.app.service.AppDataService.getM3u8ProxyUrl()
-            controller.load(PlayProgress.buildPlayUrl(raw, proxy), startMs)
+            val rawPlayUrl = PlayProgress.buildPlayUrl(raw, proxy)
+            val prepared = if (autoSkipAdEnabled) {
+                preparingPlaylist = true
+                try {
+                    runCatching {
+                        com.aitv.app.service.AdSkipService.prepareAdFreePlayUrl(rawPlayUrl)
+                    }.getOrNull()
+                } finally {
+                    preparingPlaylist = false
+                }
+            } else {
+                null
+            }
+            val finalUrl = prepared?.playUrl ?: rawPlayUrl
+            controller.load(finalUrl, startMs)
+            if (prepared != null && prepared.removedSegmentCount > 0) {
+                val sec = ((prepared.removedDurationMs + 500L) / 1000L).coerceAtLeast(1L)
+                adSkipBannerText = "已精准过滤 ${prepared.removedRangeCount} 段中插广告 (共 ${sec}s)"
+                adSkipBannerTick++
+            }
         }
     }
 
@@ -320,11 +339,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0))
     }
 
-    // 周期把播放器后端位置同步到 State（有已知中插广告段时加密至 250ms 以配合提前 600ms 跳播消闪帧）
+    // 周期把播放器后端位置同步到 State
     LaunchedEffect(Unit) {
         while (true) {
             controller.syncProgress()
-            kotlinx.coroutines.delay(if (autoSkipAdEnabled && adRanges.isNotEmpty()) 250 else 500)
+            kotlinx.coroutines.delay(500)
         }
     }
     // 每集拉取跳过段（best-effort，失败空列表）
@@ -338,41 +357,6 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 com.aitv.app.service.DoubanCacheService.getInstance(context),
             )
         }.getOrDefault(emptyList())
-    }
-    // 每集探测中插广告区间（best-effort，失败空列表）
-    LaunchedEffect(currentEpisode, currentSourceKey, autoSkipAdEnabled) {
-        adRanges = emptyList()
-        if (!autoSkipAdEnabled) return@LaunchedEffect
-        val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
-        val raw = src?.episodes?.getOrNull(currentEpisode) ?: return@LaunchedEffect
-        val proxy = com.aitv.app.service.AppDataService.getM3u8ProxyUrl()
-        val playUrl = PlayProgress.buildPlayUrl(raw, proxy)
-        adRanges = runCatching {
-            com.aitv.app.service.AdSkipService.detectAdRanges(playUrl)
-        }.getOrDefault(emptyList())
-    }
-    // 播放中命中已确认的中插广告区间时自动跳过；拖回广告前 3s 自动重新布防，并配合 2.5s 冷却防抖
-    LaunchedEffect(positionMs, durationMs, isPlaying, controller.hasStarted, adRanges, autoSkipAdEnabled) {
-        if (!autoSkipAdEnabled || !controller.hasStarted || adRanges.isEmpty()) {
-            return@LaunchedEffect
-        }
-        com.aitv.app.service.AdSkipService.rearmSkippedRanges(skippedAdStarts, positionMs)
-        if (!isPlaying) return@LaunchedEffect
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastAdSkipElapsedMs < com.aitv.app.service.AdSkipService.SKIP_COOLDOWN_MS) {
-            return@LaunchedEffect
-        }
-        val hit = com.aitv.app.service.AdSkipService.pickAdRangeToSkip(
-            ranges = adRanges,
-            positionMs = positionMs,
-            durationMs = durationMs,
-            skippedStartTimesMs = skippedAdStarts,
-        ) ?: return@LaunchedEffect
-        skippedAdStarts.add(hit.startMs)
-        lastAdSkipElapsedMs = now
-        controller.seekTo(com.aitv.app.service.AdSkipService.computeSkipTargetMs(hit, durationMs))
-        adSkipBannerText = com.aitv.app.service.AdSkipService.formatSkipMessage(hit, positionMs)
-        adSkipBannerTick++
     }
     // 加载某源「当前播放进度附近」尚未加载的分块（当前块 + 下一块），增量并入累积列表（去重）。
     suspend fun loadNearChunks(key: String) {
@@ -530,7 +514,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 播放/缓冲期间保持屏幕常亮，防止机器进入休眠/屏保；暂停或离开播放页后恢复系统息屏超时
     val keepScreenOnView = LocalView.current
-    val keepScreenOn = controller.isPlaying || controller.isBuffering
+    val keepScreenOn = controller.isPlaying || controller.isBuffering || preparingPlaylist
     DisposableEffect(keepScreenOn) {
         keepScreenOnView.keepScreenOn = keepScreenOn
         onDispose { keepScreenOnView.keepScreenOn = false }
@@ -731,7 +715,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
         // 仅「载入新内容」（首播/切集/切源，hasStarted=false）时盖全屏月牙；
         // 拖进度/同片重缓冲（hasStarted=true）不遮挡画面，让用户看着原画面 seek。
-        if (controller.isBuffering && !controller.hasStarted) {
+        if ((controller.isBuffering || preparingPlaylist) && !controller.hasStarted) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -752,7 +736,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 ) {
                     com.aitv.app.ui.MoonSpinner(size = 104.dp)
                     Text(
-                        text = "正在缓冲",
+                        text = if (preparingPlaylist) "正在过滤广告" else "正在缓冲",
                         color = Color.White.copy(alpha = 0.45f),
                         fontSize = 12.sp,
                         letterSpacing = 6.sp,
@@ -964,7 +948,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         positionMs = positionMs,
                         durationMs = durationMs,
                         controlsVisible = controlsVisible,
-                        adRanges = adRanges,
+                        adRanges = emptyList(),
                         onSeek = { controller.seekTo(it); wake() },
                         onToggle = { togglePlay() },
                         onWake = { wake() },

@@ -2,9 +2,15 @@ package com.aitv.app.service
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.aitv.app.server.LocalM3u8Server
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
@@ -13,14 +19,24 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
+data class PreparedPlayUrl(
+    val playUrl: String,
+    val removedSegmentCount: Int = 0,
+    val removedRangeCount: Int = 0,
+    val removedDurationMs: Long = 0L,
+)
+
 /**
- * 播放期中插广告自动跳播服务：
- * 1. 基于 [HlsAdAnalyzer] 解析当前集 m3u8 中的插播区间；
- * 2. 若配置了 AI 视觉接口，则对疑似区间中点抽帧复核，防止误跳正片；
- * 3. 播放进度进入区间时由播放器执行一次跳过，并支持 UI 标记与防重复触发。
+ * 播放期中插广告自动过滤服务：
+ * 1. 基于 [HlsAdAnalyzer] 解析当前集 m3u8 中的疑似插播切片区间；
+ * 2. 若配置了 AI 视觉接口，并发对疑似区间中点及首尾边界切片抽帧复核，剔除误判并收缩边界，防止误切正片；
+ * 3. 通过 [HlsAdAnalyzer.stripSegments] 直接从 m3u8 中精准剔除广告切片并由 [LocalM3u8Server] 提供给播放器，
+ *    实现 0 毫秒起止误差、无闪帧、无 seek 卡顿，同时兼容 ExoPlayer 与 MPV。
  */
 object AdSkipService {
 
@@ -32,6 +48,10 @@ object AdSkipService {
     internal const val REARM_BEFORE_START_MS = 3_000L
     internal const val SKIP_COOLDOWN_MS = 2_500L
     internal const val MAX_AI_VERIFY_RANGES = 8
+    internal const val MAX_AI_SEGMENT_CALLS = 18
+    internal const val MAX_BOUNDARY_TRIM_STEPS = 2
+    private const val AI_VERIFY_CONCURRENCY = 4
+    private const val AI_STRIP_TIMEOUT_MS = 6_000L
     private const val AI_VERIFY_TIMEOUT_MS = 15_000L
     private const val CACHE_MAX_SIZE = 32
     private const val CALL_TIMEOUT_SECONDS = 8L
@@ -49,6 +69,10 @@ object AdSkipService {
     private val cacheLock = Any()
     private val cache = object : LinkedHashMap<String, List<AdTimeRange>>(CACHE_MAX_SIZE, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<AdTimeRange>>?): Boolean =
+            size > CACHE_MAX_SIZE
+    }
+    private val preparedCache = object : LinkedHashMap<String, PreparedPlayUrl>(CACHE_MAX_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PreparedPlayUrl>?): Boolean =
             size > CACHE_MAX_SIZE
     }
 
@@ -78,6 +102,223 @@ object AdSkipService {
     }
 
     /**
+     * 对疑似广告切片区间执行 AI 中点复核 + 首尾边界收缩：
+     * - 中点判为正片（false）：整段丢弃，防误删正片；
+     * - 中点判为广告（true）且区间 >= 3 片：最多向内复核首/尾各 [MAX_BOUNDARY_TRIM_STEPS] 片，
+     *   若首片或尾片实为正片则自动收缩边界，避免吃掉广告前后正片；
+     * - 抽帧/网络异常（null）或超出调用预算：保守沿用启发式切片范围。
+     */
+    internal suspend fun refineAdSegmentIndices(
+        ranges: List<AdTimeRange>,
+        maxAiCalls: Int = MAX_AI_SEGMENT_CALLS,
+        verifier: suspend (Int) -> Boolean?,
+    ): Set<Int> {
+        if (ranges.isEmpty()) return emptySet()
+        val callsUsed = AtomicInteger(0)
+        suspend fun checkSegment(segIndex: Int): Boolean? {
+            if (callsUsed.incrementAndGet() > maxAiCalls) return null
+            return verifier(segIndex)
+        }
+
+        val removeSet = LinkedHashSet<Int>()
+        for (range in ranges) {
+            val start = range.startSegmentIndex
+            val end = range.endSegmentIndex
+            if (start < 0 || end < start) continue
+
+            val mid = start + (end - start) / 2
+            val midVerdict = checkSegment(mid)
+            if (midVerdict == false) {
+                continue
+            }
+
+            var trimmedStart = start
+            var trimmedEnd = end
+            if (midVerdict == true && end - start + 1 >= 3) {
+                var leftSteps = 0
+                while (trimmedStart < mid && leftSteps < MAX_BOUNDARY_TRIM_STEPS) {
+                    val v = checkSegment(trimmedStart)
+                    if (v == false) {
+                        trimmedStart++
+                        leftSteps++
+                    } else {
+                        break
+                    }
+                }
+                var rightSteps = 0
+                while (trimmedEnd > mid && rightSteps < MAX_BOUNDARY_TRIM_STEPS) {
+                    val v = checkSegment(trimmedEnd)
+                    if (v == false) {
+                        trimmedEnd--
+                        rightSteps++
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            for (idx in trimmedStart..trimmedEnd) {
+                removeSet.add(idx)
+            }
+        }
+        return removeSet
+    }
+
+    /**
+     * 生成「已按切片精准剔除中插广告」的播放地址；若无广告、非 m3u8、含独立音轨或任意环节异常，
+     * 安全返回原 [playUrl]（removedSegmentCount = 0），绝不阻塞或中断起播。
+     */
+    suspend fun prepareAdFreePlayUrl(playUrl: String): PreparedPlayUrl = withContext(Dispatchers.IO) {
+        val fallback = PreparedPlayUrl(playUrl = playUrl)
+        if (playUrl.isBlank() || isDirectVideoUrl(playUrl)) return@withContext fallback
+
+        val hasAi = AppDataService.hasAiVisionConfigSync()
+        val cacheKey = "$playUrl|$hasAi"
+        val cached = synchronized(cacheLock) { preparedCache[cacheKey] }
+        if (cached != null) {
+            if (cached.removedSegmentCount == 0 || LocalM3u8Server.isEntryActive(cached.playUrl)) {
+                return@withContext cached
+            }
+        }
+
+        val content = fetchM3u8Text(playUrl) ?: return@withContext fallback
+        val isMaster = content.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+        if (isMaster && HlsAdAnalyzer.hasExternalMediaTracks(content)) {
+            synchronized(cacheLock) { preparedCache[cacheKey] = fallback }
+            return@withContext fallback
+        }
+
+        val variantUrl = if (isMaster) HlsAdAnalyzer.extractBestVariantUrl(content, playUrl) else null
+        val (mediaUrl, mediaContent) = if (variantUrl != null) {
+            val sub = fetchM3u8Text(variantUrl) ?: return@withContext fallback
+            variantUrl to sub
+        } else {
+            playUrl to content
+        }
+
+        val suspected = HlsAdAnalyzer.analyze(mediaContent, mediaUrl).suspectedAdRanges
+        if (suspected.isEmpty()) {
+            synchronized(cacheLock) { preparedCache[cacheKey] = fallback }
+            return@withContext fallback
+        }
+
+        val removeIndices = if (hasAi) {
+            verifySegmentIndicesWithAi(playUrl, mediaUrl, mediaContent, suspected)
+        } else {
+            collectHeuristicIndices(suspected)
+        }
+        if (removeIndices.isEmpty()) {
+            synchronized(cacheLock) { preparedCache[cacheKey] = fallback }
+            return@withContext fallback
+        }
+
+        val stripped = HlsAdAnalyzer.stripSegments(mediaContent, mediaUrl, removeIndices)
+        if (stripped.removedSegmentCount <= 0) {
+            synchronized(cacheLock) { preparedCache[cacheKey] = fallback }
+            return@withContext fallback
+        }
+
+        val localUrl = LocalM3u8Server.register(stripped.playlist) ?: return@withContext fallback
+        val prepared = PreparedPlayUrl(
+            playUrl = localUrl,
+            removedSegmentCount = stripped.removedSegmentCount,
+            removedRangeCount = stripped.removedRangeCount,
+            removedDurationMs = stripped.removedDurationMs,
+        )
+        synchronized(cacheLock) { preparedCache[cacheKey] = prepared }
+        runCatching {
+            Log.i(
+                "AdSkipService",
+                "Stripped m3u8 ads: url=${playUrl.take(64)}, ranges=${prepared.removedRangeCount}, " +
+                    "segments=${prepared.removedSegmentCount}, durationMs=${prepared.removedDurationMs}",
+            )
+        }
+        prepared
+    }
+
+    private fun collectHeuristicIndices(ranges: List<AdTimeRange>): Set<Int> {
+        val out = LinkedHashSet<Int>()
+        for (range in ranges) {
+            if (range.startSegmentIndex >= 0 && range.endSegmentIndex >= range.startSegmentIndex) {
+                for (i in range.startSegmentIndex..range.endSegmentIndex) {
+                    out.add(i)
+                }
+            }
+        }
+        return out
+    }
+
+    private suspend fun verifySegmentIndicesWithAi(
+        playUrl: String,
+        mediaUrl: String,
+        mediaContent: String,
+        suspected: List<AdTimeRange>,
+    ): Set<Int> {
+        val timelineSegments = HlsAdAnalyzer.parseTimelineSegments(mediaContent, mediaUrl)
+        if (timelineSegments.isEmpty()) {
+            return collectHeuristicIndices(suspected)
+        }
+
+        val keyCache = ConcurrentHashMap<String, ByteArray>()
+        val callsUsed = AtomicInteger(0)
+        val semaphore = Semaphore(AI_VERIFY_CONCURRENCY)
+        val perRangeResults = Array<Set<Int>?>(suspected.size) { null }
+
+        suspend fun checkSegment(segIndex: Int): Boolean? {
+            if (segIndex !in timelineSegments.indices) return null
+            if (callsUsed.incrementAndGet() > MAX_AI_SEGMENT_CALLS) return null
+            val seg = timelineSegments[segIndex]
+            return semaphore.withPermit {
+                val bmp = FrameWatermarkDetector.sampleFrameFromSegment(seg, keyCache)
+                    ?: return@withPermit null
+                try {
+                    AiVisionService.isAdFrame(bmp)
+                } finally {
+                    runCatching { bmp.recycle() }
+                }
+            }
+        }
+
+        try {
+            withTimeoutOrNull(AI_STRIP_TIMEOUT_MS) {
+                coroutineScope {
+                    suspected.mapIndexed { idx, range ->
+                        async(Dispatchers.IO) {
+                            if (idx >= MAX_AI_VERIFY_RANGES) {
+                                perRangeResults[idx] = collectHeuristicIndices(listOf(range))
+                                return@async
+                            }
+                            perRangeResults[idx] = refineAdSegmentIndices(
+                                ranges = listOf(range),
+                                maxAiCalls = MAX_AI_SEGMENT_CALLS,
+                                verifier = { segIdx -> checkSegment(segIdx) },
+                            )
+                        }
+                    }.awaitAll()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 未完成区间在下方自动降级为启发式结果
+        }
+
+        val merged = LinkedHashSet<Int>()
+        suspected.forEachIndexed { idx, range ->
+            val resolved = perRangeResults[idx] ?: collectHeuristicIndices(listOf(range))
+            merged.addAll(resolved)
+        }
+        runCatching {
+            Log.i(
+                "AdSkipService",
+                "AI strip verify: url=${playUrl.take(64)}, suspectedRanges=${suspected.size}, " +
+                    "removedSegments=${merged.size}, aiCalls=${callsUsed.get()}",
+            )
+        }
+        return merged
+    }
+
+    /**
      * 探测播放地址中的疑似中插广告区间。失败安全返回空列表，不中断正常起播。
      */
     suspend fun detectAdRanges(playUrl: String): List<AdTimeRange> = withContext(Dispatchers.IO) {
@@ -88,7 +329,7 @@ object AdSkipService {
         synchronized(cacheLock) { cache[cacheKey] }?.let { return@withContext it }
 
         val content = fetchM3u8Text(playUrl) ?: return@withContext emptyList()
-        val variantUrl = HlsAdAnalyzer.extractFirstVariantUrl(content, playUrl)
+        val variantUrl = HlsAdAnalyzer.extractBestVariantUrl(content, playUrl)
         val (mediaUrl, mediaContent) = if (variantUrl != null) {
             val sub = fetchM3u8Text(variantUrl)
             if (sub != null) variantUrl to sub else playUrl to content

@@ -105,4 +105,29 @@ class AdSkipServiceTest {
         assertTrue(filtered.any { it.startMs == 80_000L })
         assertTrue(filtered.any { it.startMs == 90_000L })
     }
+
+    @Test
+    fun refine_ad_segment_indices_trims_movie_boundary_segments_and_drops_false_positives() = runBlocking {
+        // 区间1: [10..14] 中 10 和 14 是正片，11..13 是真广告 -> 应精准收缩为 {11, 12, 13}
+        // 区间2: [30..32] 中点 31 是正片 -> 整段丢弃
+        // 区间3: [50..52] 中点抽帧失败(null) -> 保守保留 {50, 51, 52}
+        val ranges = listOf(
+            AdTimeRange(100_000L, 150_000L, "段1", startSegmentIndex = 10, endSegmentIndex = 14),
+            AdTimeRange(300_000L, 330_000L, "段2", startSegmentIndex = 30, endSegmentIndex = 32),
+            AdTimeRange(500_000L, 530_000L, "段3", startSegmentIndex = 50, endSegmentIndex = 52),
+        )
+
+        val verdicts = mapOf(
+            10 to false,
+            11 to true,
+            12 to true,
+            13 to true,
+            14 to false,
+            31 to false,
+            51 to null,
+        )
+
+        val indices = AdSkipService.refineAdSegmentIndices(ranges) { segIdx -> verdicts[segIdx] }
+        assertEquals(setOf(11, 12, 13, 50, 51, 52), indices)
+    }
 }
