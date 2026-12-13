@@ -12,6 +12,7 @@ data class AdTimeRange(
     val startSegmentIndex: Int = -1,
     val endSegmentIndex: Int = -1,
     val confidence: AdConfidence = AdConfidence.MEDIUM,
+    val repeatedInsert: Boolean = false,
 )
 
 data class HlsStripResult(
@@ -44,7 +45,7 @@ data class HlsAdReport(
     val hasAd: Boolean get() = adSegmentCount > 0
 }
 
-/** 分片级分析。只有短且明确标为广告的路径可以独立触发删除。 */
+/** 分片级分析。明确广告路径及严格匹配的重复插播可以在本地判定。 */
 object HlsAdAnalyzer {
     private val explicitPath = Regex(
         """(?:^|/)(?:ads?|advertisements?|guanggao)(?:/|(?:[-_]?\d+)?\.(?:ts|m4s|mp4)$)""",
@@ -54,6 +55,7 @@ object HlsAdAnalyzer {
     )
 
     private enum class Evidence(val confidence: AdConfidence, val reason: String) {
+        REPEATED_INSERT(AdConfidence.HIGH, "多次重复的独立插播"),
         EXPLICIT(AdConfidence.HIGH, "明确广告路径"),
         KEYWORD(AdConfidence.MEDIUM, "疑似广告路径"),
         SOURCE_BREAK(AdConfidence.MEDIUM, "分段处短暂切换来源或目录"),
@@ -63,14 +65,58 @@ object HlsAdAnalyzer {
 
     private data class SegmentInfo(
         val index: Int,
+        val url: String,
         val host: String,
         val dirPrefix: String,
         val durationSec: Double,
         val startMs: Long,
         val endMs: Long,
         val groupId: Int,
+        val keyBefore: String?,
         val pathEvidence: Evidence?,
     )
+
+    /**
+     * 片尾的独立短片至少两次原样出现在长正片之间，且整体占比很低时才免复核。
+     * 单独换源、重置加密或重复节目转场仍沿用普通的候选判定。
+     */
+    private fun markRepeatedInserts(
+        groups: List<List<SegmentInfo>>,
+        durations: List<Double>,
+        mainHost: String,
+        mainDir: String,
+        evidence: Array<Evidence?>,
+    ) {
+        if (groups.size < 6 || mainHost.isBlank() || mainDir.isBlank()) return
+        val tail = groups.last()
+        if (tail.size < 2 || durations.last() !in 3.0..60.0) return
+        val first = tail.first()
+        if (first.dirPrefix.isBlank() || first.dirPrefix == mainDir ||
+            first.host.isBlank() || first.host == mainHost ||
+            tail.any { it.dirPrefix != first.dirPrefix || it.host != first.host } ||
+            tail.all { it.url == first.url }
+        ) return
+
+        fun mainSection(i: Int): Boolean = durations[i] >= 60.0 &&
+            groups[i].all { it.host == mainHost && it.dirPrefix == mainDir }
+        fun matchesTail(i: Int): Boolean {
+            val group = groups[i]
+            if (group.size != tail.size || !mainSection(i - 1)) return false
+            if (i != groups.lastIndex && !mainSection(i + 1)) return false
+            if (!group.first().keyBefore.equals("#EXT-X-KEY:METHOD=NONE", ignoreCase = true)) return false
+            // 按原顺序比较完整地址（含大小写和查询串）和每片时长。
+            return group.indices.all { j ->
+                (j == 0 || group[j].keyBefore == null) &&
+                    group[j].url == tail[j].url && group[j].durationSec == tail[j].durationSec
+            }
+        }
+        if (!matchesTail(groups.lastIndex)) return
+        val copies = (1 until groups.lastIndex).filter(::matchesTail) + groups.lastIndex
+        if (copies.size < 3 || copies.size * durations.last() > durations.sum() * 0.05) return
+        for (i in copies) {
+            for (seg in groups[i]) evidence[seg.index] = Evidence.REPEATED_INSERT
+        }
+    }
 
     /**
      * 本机服务只返回静态快照，不能替代直播窗口或截断的播放列表。
@@ -348,6 +394,7 @@ object HlsAdAnalyzer {
         var hasPendingInf = false
         var groupId = 0
         var discontinuityCount = 0
+        var keyBefore: String? = null
         var cursorUs = 0L
 
         for (raw in m3u8Content.lineSequence()) {
@@ -359,6 +406,7 @@ object HlsAdAnalyzer {
                     pendingDuration = durStr.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: 0.0
                     hasPendingInf = true
                 }
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> keyBefore = line
                 line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true) -> {
                     discontinuityCount++
                     if (segments.isNotEmpty()) {
@@ -378,12 +426,14 @@ object HlsAdAnalyzer {
                     segments.add(
                         SegmentInfo(
                             index = segments.size,
+                            url = absUrl,
                             host = uri?.host.orEmpty().lowercase(),
                             dirPrefix = path.substringBeforeLast('/', ""),
                             durationSec = dur,
                             startMs = startMs,
                             endMs = endMs,
                             groupId = groupId,
+                            keyBefore = keyBefore,
                             pathEvidence = when {
                                 explicitPath.containsMatchIn(path) -> Evidence.EXPLICIT
                                 possiblePath.containsMatchIn(path) -> Evidence.KEYWORD
@@ -391,6 +441,7 @@ object HlsAdAnalyzer {
                             },
                         )
                     )
+                    keyBefore = null
                     pendingDuration = 0.0
                     hasPendingInf = false
                 }
@@ -429,6 +480,7 @@ object HlsAdAnalyzer {
                 val main = groups[durations.indices.maxBy { durations[it] }]
                 val mainHost = main.groupingBy { it.host }.eachCount().maxBy { it.value }.key
                 val mainDir = main.groupingBy { it.dirPrefix }.eachCount().maxBy { it.value }.key
+                markRepeatedInserts(groups, durations, mainHost, mainDir, evidence)
                 for ((g, group) in groups.withIndex()) {
                     val duration = durations[g]
                     if (!isShortRun(duration)) continue
@@ -490,6 +542,7 @@ object HlsAdAnalyzer {
                     startSegmentIndex = start,
                     endSegmentIndex = index - 1,
                     confidence = signal.confidence,
+                    repeatedInsert = signal == Evidence.REPEATED_INSERT,
                 ),
             )
         }

@@ -70,11 +70,8 @@ object SpeedTestService {
     private val visualGate = Semaphore(MAX_CONCURRENT_VISUAL)
 
     /** 选要测的链接：优先第二集，否则第一集，无集数返回 null。 */
-    fun testUrl(source: SearchResult): String? = when {
-        source.episodes.size >= 2 -> source.episodes[1]
-        source.episodes.isNotEmpty() -> source.episodes[0]
-        else -> null
-    }
+    fun testUrl(source: SearchResult): String? =
+        (source.episodes.getOrNull(1) ?: source.episodes.firstOrNull())?.let(::resolveEpisodeUrl)
 
     /**
      * 并发测速全部源。每个源测完（成功或失败）立即通过 [onResult] 回调，便于 UI 实时出分。

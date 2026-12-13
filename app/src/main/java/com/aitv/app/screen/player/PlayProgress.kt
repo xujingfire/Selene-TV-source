@@ -2,6 +2,7 @@ package com.aitv.app.screen.player
 
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResult
+import com.aitv.app.service.resolveEpisodeUrl
 import java.net.URLEncoder
 
 /**
@@ -10,11 +11,12 @@ import java.net.URLEncoder
  */
 object PlayProgress {
 
-    /** m3u8 代理拼接：代理为空返回原 URL，否则 URL-encode 后加前缀。 */
+    /** 播放和预分析也可能读到旧缓存中的网页地址。先取直链，再拼用户配置的代理。 */
     fun buildPlayUrl(rawUrl: String, proxyUrl: String): String {
-        if (proxyUrl.isBlank()) return rawUrl
+        val url = resolveEpisodeUrl(rawUrl)
+        if (proxyUrl.isBlank()) return url
         // 用 String 重载而非 Charset 重载：后者需 API 33，minSdk 23 会触发 NewApi lint 错误
-        return proxyUrl + URLEncoder.encode(rawUrl, "UTF-8")
+        return proxyUrl + URLEncoder.encode(url, "UTF-8")
     }
 
     /** 由当前源 + 进度构造播放记录。play_time/total_time 单位为秒（MoonTV 约定）。 */

@@ -25,19 +25,21 @@ internal object AdReview {
         concurrency: Int = 3,
         check: suspend (Int) -> Boolean? = { null },
     ): Result {
-        val candidates = mutableMapOf<Int, AdConfidence>()
+        val candidates = mutableMapOf<Int, AdTimeRange>()
         for (range in ranges) {
             if (range.startSegmentIndex !in segments.indices ||
                 range.endSegmentIndex !in range.startSegmentIndex..segments.lastIndex) continue
             for (index in range.startSegmentIndex..range.endSegmentIndex) {
-                candidates[index] = range.confidence
+                candidates[index] = range
             }
         }
         val verified = ConcurrentHashMap<Int, Boolean>()
         val anchors = probes.asSequence().filter { it in segments.indices && it !in candidates }
             .distinct().take(MAX_PROBES).toList()
-        val targets = candidates.keys.filter { candidates[it] != AdConfidence.LOW }
-            .sortedBy { candidates[it] != AdConfidence.MEDIUM }.take(MAX_CHECKS)
+        // 完整重复插播已由本地规则确认。保留它们在候选表中，避免隐藏抽查再次命中。
+        val targets = candidates.entries
+            .filter { !it.value.repeatedInsert && it.value.confidence != AdConfidence.LOW }
+            .sortedBy { it.value.confidence != AdConfidence.MEDIUM }.take(MAX_CHECKS).map { it.key }
         val gate = Semaphore(concurrency)
         val attempted = mutableSetOf<Int>()
         suspend fun review(indices: List<Int>) = coroutineScope {
@@ -71,8 +73,8 @@ internal object AdReview {
         } == true
 
         val removed = mutableSetOf<Int>()
-        for ((i, confidence) in candidates) {
-            when (confidence) {
+        for ((i, range) in candidates) {
+            when (range.confidence) {
                 AdConfidence.HIGH -> if (verified[i] != false) removed += i
                 AdConfidence.MEDIUM -> if (verified[i] == true) removed += i
                 AdConfidence.LOW -> Unit

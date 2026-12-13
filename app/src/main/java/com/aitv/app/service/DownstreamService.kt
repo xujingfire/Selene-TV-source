@@ -266,7 +266,7 @@ object DownstreamService {
     /**
      * 解析单个搜索结果项
      */
-    private fun parseSearchResultItem(
+    internal fun parseSearchResultItem(
         item: JsonObject,
         resource: SearchResource
     ): SearchResult? {
@@ -283,9 +283,12 @@ object DownstreamService {
                 
                 for (titleUrl in titleUrlArray) {
                     val episodeTitleUrl = titleUrl.split("$")
-                    if (episodeTitleUrl.size == 2 && episodeTitleUrl[1].endsWith(".m3u8")) {
+                    if (episodeTitleUrl.size != 2) continue
+                    val raw = episodeTitleUrl[1]
+                    val resolved = resolveEpisodeUrl(raw)
+                    if (resolved != raw || raw.endsWith(".m3u8")) {
                         matchTitles.add(episodeTitleUrl[0])
-                        matchEpisodes.add(episodeTitleUrl[1])
+                        matchEpisodes.add(resolved)
                     }
                 }
                 
