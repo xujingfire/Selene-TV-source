@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
+import com.aitv.app.model.PlayHistory
+import com.aitv.app.model.PlayRecord
 import com.aitv.app.screen.detail.sourceKey
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AdTimeline
@@ -154,7 +156,8 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var wasPlayingBeforePause by remember { mutableStateOf(false) }
     val autoSkipAdEnabled = remember { AppDataService.isAutoSkipAdEnabledSync() }
     val originalOnly = remember { mutableMapOf<EpisodeKey, AdTimeline>() }
-    val sessionPositions = remember { mutableMapOf<EpisodeKey, Long>() }
+    val sessionPositions = remember { mutableMapOf<Int, PlayProgress.Position>() }
+    var exiting by remember { mutableStateOf(false) }
     var activePlayback by remember { mutableStateOf<EpisodePlayback?>(null) }
     var pendingStartMs by remember { mutableLongStateOf(launch.startPositionMs) }
     var preparingPlaylist by remember { mutableStateOf(false) }
@@ -224,14 +227,18 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 统一保存入口：仅在本源成功起播过（hasStarted）时才落记录——死链/未起播不存。
     fun saveProgress(force: Boolean) {
+        if (exiting || controller.error != null) return
         val loaded = activePlayback ?: return
+        val currentMs = controller.positionMs
         val progress = loaded.originalProgress(
             EpisodeKey(currentSourceKey, currentEpisode), controller.hasStarted,
-            controller.positionMs, controller.durationMs, launch.durationMs,
+            currentMs, controller.durationMs, launch.durationMs,
         ) ?: return
         val src = launch.sources.firstOrNull { sourceKey(it) == loaded.key.sourceKey } ?: return
-        sessionPositions[loaded.key] = progress.positionMs
-        reporter.save(src, launch.title, loaded.key.index, progress.positionMs, progress.durationMs, force = force)
+        val contentMs = originalOnly[loaded.key]?.toFilteredMs(currentMs) ?: currentMs
+        sessionPositions[loaded.key.index] = PlayProgress.Position(loaded.key.sourceKey, progress.positionMs, contentMs)
+        reporter.save(src, launch.title, loaded.key.index, progress.positionMs, progress.durationMs,
+            force = force, contentPositionMs = contentMs)
     }
 
     fun togglePlay() {
@@ -286,24 +293,27 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     }
     val stopSpeedTest: () -> Unit = { speedTestJob?.cancel() }
 
-    // 该 source+id 的播放记录（用于逐集续看：记录的 index 与目标集吻合时恢复其位置）
-    var sourceRecord by remember(currentSourceKey) { mutableStateOf<com.aitv.app.model.PlayRecord?>(null) }
+    // 逐集续看与详情页共用同一条影片记录。
+    var sourceRecord by remember(currentSourceKey) { mutableStateOf<PlayRecord?>(null) }
     LaunchedEffect(currentSourceKey) {
         val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
         sourceRecord = if (src != null) {
             try {
+                reporter.awaitPendingWrites()
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.aitv.app.data.Repositories.userData().getPlayRecords()["${src.source}+${src.id}"]
+                    PlayHistory.Index(com.aitv.app.data.Repositories.userData().getPlayRecords()).find(src)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) { null }
         } else null
     }
 
-    // 目标集的续看起点（毫秒）：记录 index 命中该集才用，否则 0
-    fun resumeForEpisode(index: Int): Long {
-        sessionPositions[EpisodeKey(currentSourceKey, index)]?.let { return it }
-        val rec = sourceRecord ?: return 0L
-        return if (rec.index - 1 == index) rec.playTime * 1000 else 0L
+    fun resumeForEpisode(index: Int): PlayProgress.Resume {
+        val timeline = originalOnly[EpisodeKey(currentSourceKey, index)]
+        sessionPositions[index]?.let { return it.resume(currentSourceKey, timeline) }
+        val rec = sourceRecord?.takeIf { it.index - 1 == index } ?: return PlayProgress.Resume(0L, false, 0L)
+        return PlayProgress.resume(rec, currentSourceKey, timeline)
     }
 
     fun loadPlayback(loaded: EpisodePlayback, playWhenReady: Boolean = true) {
@@ -384,7 +394,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 首帧载入起播集（带进入时的续看位置）
     LaunchedEffect(Unit) {
-        playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0), recordedDurationMs = launch.durationMs)
+        playEpisode(currentEpisode, launch.startPositionMs.coerceAtLeast(0), launch.fromAnotherSource, launch.durationMs)
     }
 
     // 连续稳定播放后仅预分析同源下一集；暂停、缓冲、切集、退后台或离开页面都会取消。
@@ -668,9 +678,16 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     BackHandler(enabled = panelOpen && !speedPopupOpen && !aspectPopupOpen && !danmakuMenuOpen) { panelOpen = false }
     BackHandler(enabled = !panelOpen && controlsVisible && !speedPopupOpen && !aspectPopupOpen && !danmakuMenuOpen) { controlsVisible = false }
     BackHandler(enabled = !panelOpen && !controlsVisible && !speedPopupOpen && !aspectPopupOpen && !danmakuMenuOpen) {
+        if (exiting) return@BackHandler
         if (backExitArmed) {
             saveProgress(force = true)
-            onExit()
+            exiting = true
+            loadEpisodeJob?.cancel()
+            controller.pause()
+            scope.launch {
+                reporter.awaitPendingWrites()
+                onExit()
+            }
         } else {
             backExitArmed = true
         }
@@ -745,6 +762,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             // 故在此直接拦截：吞掉 DOWN，UP 时手动调 Dialog 的 onBackPressedDispatcher，仍由下方分层
             // BackHandler（收面板/隐控制条/二次确认退出）调度——绕开对 startTracking 的依赖。
             .onPreviewKeyEvent { e ->
+                if (exiting) return@onPreviewKeyEvent true
                 if (e.key != Key.Back) return@onPreviewKeyEvent false
                 if (e.type == KeyEventType.KeyUp && !e.nativeKeyEvent.isCanceled) {
                     backDispatcher?.onBackPressed()
@@ -1143,35 +1161,34 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         reporter.resetThrottle()
                         currentEpisode = idx
                         panelOpen = false
-                        val savedDuration = sourceRecord?.takeIf {
-                            it.index - 1 == idx && EpisodeKey(currentSourceKey, idx) !in sessionPositions
-                        }?.totalTime ?: 0L
-                        playEpisode(idx, resumeForEpisode(idx), recordedDurationMs = savedDuration * 1000)
+                        val resume = resumeForEpisode(idx)
+                        playEpisode(idx, resume.startMs, resume.fromAnotherSource, resume.recordedDurationMs)
                         wake()
                     },
                     onPickSource = pick@{ key ->
                         if (key != currentSourceKey) {
                             val newSrc = launch.sources.firstOrNull { sourceKey(it) == key } ?: return@pick
-                            if (newSrc.episodes.isEmpty()) return@pick
-                            val oldSrc = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
-                            // 新源成功保存后再删除旧源记录，避免切到死链时丢失续看进度。
-                            oldSrc?.let { reporter.retireAfterSave(it) }
+                            if (currentEpisode !in newSrc.episodes.indices) {
+                                playbackNotice = PlaybackNotice(
+                                    "此源没有第 ${currentEpisode + 1} 集，请选择其他源",
+                                    warning = true,
+                                    waitForStart = false,
+                                )
+                                return@pick
+                            }
+                            // 先保存已起播的旧源，新源有效保存时仓库才会替换它。
+                            saveProgress(force = true)
                             reporter.resetThrottle()
                             val carriedMs = activePlayback?.let {
                                 if (controller.hasStarted) controller.positionMs else it.startMs
                             } ?: pendingStartMs
-                            // 与原选择策略一致，新源集数不足时回落到其最后一集的开头。
-                            val newEpisode = currentEpisode.coerceIn(0, newSrc.episodes.lastIndex)
-                            val startMs = if (newEpisode == currentEpisode) {
-                                EpisodePlayback.transferMs(
-                                    carriedMs,
-                                    originalOnly[EpisodeKey(currentSourceKey, currentEpisode)],
-                                    originalOnly[EpisodeKey(key, newEpisode)],
-                                )
-                            } else 0L
+                            val startMs = EpisodePlayback.transferMs(
+                                carriedMs,
+                                originalOnly[EpisodeKey(currentSourceKey, currentEpisode)],
+                                originalOnly[EpisodeKey(key, currentEpisode)],
+                            )
                             currentSourceKey = key
-                            currentEpisode = newEpisode
-                            playEpisode(newEpisode, startMs, fromAnotherSource = true)
+                            playEpisode(currentEpisode, startMs, fromAnotherSource = true)
                         }
                         panelOpen = false; wake()
                     },

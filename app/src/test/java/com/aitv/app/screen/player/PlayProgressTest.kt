@@ -1,10 +1,16 @@
 package com.aitv.app.screen.player
 
+import com.aitv.app.model.PlayRecord
+import com.aitv.app.model.SearchResult
+import com.aitv.app.service.AdTimeline
+import com.aitv.app.service.HlsTimelineSegment
+import com.aitv.app.service.PreparedPlayUrl
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import com.aitv.app.model.SearchResult
 
 class PlayProgressTest {
 
@@ -46,6 +52,69 @@ class PlayProgressTest {
         assertEquals(2700L, r.totalTime)
         assertEquals(1_700_000_000_000, r.saveTime)
         assertEquals("示例剧", r.searchTitle)
+    }
+
+    @Test
+    fun buildRecord_keeps_source_season_and_valid_metadata() {
+        val src = source().copy(title = "示例剧 第二季", doubanId = 123)
+        val record = PlayProgress.buildRecord(src, "示例剧", 0, 65_321, 120_000, contentPositionMs = 55_321)
+        assertEquals(src.title, record.title)
+        assertEquals(src.title, record.searchTitle)
+        assertEquals(123L, record.doubanId)
+        assertEquals(65L, record.playTime)
+        assertEquals(55L, record.contentTime)
+
+        val fallback = PlayProgress.buildRecord(src.copy(title = " ", doubanId = 0), "示例剧", 0, 2000, 60_000)
+        assertEquals("示例剧", fallback.title)
+        assertNull(fallback.doubanId)
+        assertEquals(fallback.playTime, fallback.contentTime)
+    }
+
+    @Test
+    fun resume_preserves_content_time_on_switch_without_subtracting_ads_twice() = runBlocking {
+        val timeline = AdTimeline.fromRemoved(
+            listOf(HlsTimelineSegment(0, 0L, "segment.ts", 10_000, 20_000)), setOf(0),
+        )
+        val record = PlayProgress.buildRecord(source(), "示例剧", 1, 65_000, 120_000, contentPositionMs = 55_000)
+        val same = PlayProgress.resume(record, record.sourceKey)
+        assertEquals(PlayProgress.Resume(65_000, false, 120_000), same)
+        val other = PlayProgress.resume(record, "another+1")
+        assertEquals(PlayProgress.Resume(55_000, true, 0), other)
+        val prepared = PreparedPlayUrl("filtered", 1, 1, 10_000, timeline, 120_000)
+        for (resume in listOf(same, other)) {
+            val loaded = EpisodePlayback.prepare(
+                EpisodeKey(if (resume.fromAnotherSource) "another+1" else record.sourceKey, 1),
+                "original", resume.startMs, resume.fromAnotherSource, resume.recordedDurationMs,
+            ) { prepared }
+            assertEquals(55_000L, loaded.startMs)
+        }
+        assertEquals(65_000L, PlayProgress.resume(record, "another+1", timeline).startMs)
+        assertEquals(65_000L, PlayProgress.resume(record.copy(contentTime = null), "another+1").startMs)
+        val session = PlayProgress.Position(record.sourceKey, 65_321L, 55_321L)
+        assertEquals(65_321L, session.resume(record.sourceKey).startMs)
+        assertEquals(55_321L, session.resume("another+1").startMs)
+        assertEquals(65_321L, session.resume("another+1", timeline).startMs)
+    }
+
+    @Test
+    fun exit_waits_for_ordered_writes_and_failed_source_leaves_last_progress_intact() = runBlocking {
+        val saved = mutableListOf<PlayRecord>()
+        val reporter = PlayProgressReporter {
+            if (it.source == "failed") error("write failed")
+            saved.add(it)
+        }
+        reporter.save(source(), "示例剧", 1, 10_000, 60_000, force = true)
+        reporter.resetThrottle()
+        reporter.save(source().copy(source = "unstarted"), "示例剧", 1, 0, 60_000, force = true)
+        reporter.save(source().copy(source = "failed"), "示例剧", 1, 20_000, 60_000, force = true)
+        reporter.awaitPendingWrites()
+        assertEquals("qq", saved.single().source)
+        reporter.resetThrottle()
+        reporter.save(source().copy(source = "B"), "示例剧", 1, 30_000, 60_000, force = false)
+        reporter.save(source().copy(source = "C"), "示例剧", 1, 40_000, 60_000, force = true, contentPositionMs = 35_000)
+        reporter.awaitPendingWrites()
+        assertEquals(listOf("qq", "B", "C"), saved.map { it.source })
+        assertEquals(35L, saved.last().contentTime)
     }
 
     @Test

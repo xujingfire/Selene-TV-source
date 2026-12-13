@@ -18,8 +18,14 @@ data class PlayRecord(
     val playTime: Long,
     val totalTime: Long,
     val saveTime: Long,
-    val searchTitle: String
+    val searchTitle: String,
+    /** 仅用于区分同名作品，不改变从历史卡片进入详情时携带的源。 */
+    val doubanId: Long? = null,
+    /** 去掉已识别广告的进度（秒）。同源继续使用原片 playTime。 */
+    val contentTime: Long? = null,
 ) {
+    val sourceKey: String get() = "$source+$id"
+
     /**
      * 将播放记录转换为 VideoInfo
      */

@@ -6,11 +6,7 @@ import com.aitv.app.screen.detail.sourceKey
 
 /**
  * 播放页入口。与 [com.aitv.app.screen.DetailEntry] 一样是内存覆盖层参数，
- * 直接携带详情页已解析好的对象，播放页本身不再发起任何网络请求。
- *
- * 注意：当前项目无内置播放器（无 Media3/ExoPlayer），舞台为占位实现、进度为模拟。
- * 真正接入播放器时，只需把 [PlayerScreen] 的占位舞台替换为 PlayerView/SurfaceView，
- * 并用真实的 position/duration 驱动现有 controls 即可，UI 与焦点模型无需改动。
+ * 直接携带详情页已解析好的对象。
  */
 data class PlayerLaunch(
     /** 作品标题（用于顶部标题条与详情面板回退）。 */
@@ -25,10 +21,12 @@ data class PlayerLaunch(
     val episodeIndex: Int,
     /** 续看起播位置（毫秒）。 */
     val startPositionMs: Long = 0L,
-    /** 模拟时长（毫秒）。接入真实播放器后由播放器回填。 */
+    /** 历史时长（毫秒），后端时长就绪前使用。 */
     val durationMs: Long = 45 * 60 * 1000L,
     /** TMDB 媒体引用（用于片头/片尾跳过等需要 TMDB ID 的功能）。可为空（未配 key 或解析失败）。 */
     val tmdbRef: com.aitv.app.model.TmdbMediaRef? = null,
+    /** 由其他源续看时，startPositionMs 已是净进度，播放时不再扣一次广告时长。 */
+    val fromAnotherSource: Boolean = false,
 ) {
     val selectedSource: SearchResult?
         get() = sources.firstOrNull { sourceKey(it) == selectedSourceKey }

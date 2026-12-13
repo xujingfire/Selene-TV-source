@@ -47,7 +47,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResult
 import com.aitv.app.model.SourceSpeed
 import com.aitv.app.model.SpeedTestState
@@ -55,6 +54,7 @@ import com.aitv.app.screen.detail.DetailSourceResolver
 import com.aitv.app.screen.detail.DetailUiState
 import com.aitv.app.screen.detail.SourceFilter
 import com.aitv.app.screen.detail.sourceKey
+import com.aitv.app.screen.player.PlayProgress
 import com.aitv.app.screen.player.PlayerLaunch
 import com.aitv.app.screen.player.PlayerScreen
 import com.aitv.app.data.Repositories
@@ -329,21 +329,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         } catch (e: Exception) { android.util.Log.w("DetailScreen", "收藏列表加载失败", e) }
     }
 
-    // 默认选中源：History 优先选中来源 source+id；否则最近播放记录，再否则第一个
-    LaunchedEffect(state.sources, state.playRecords, entry) {
-        val current = state.selectedSourceKey
-        val stillValid = current != null && state.sources.any { sourceKey(it) == current }
-        if (!stillValid && state.sources.isNotEmpty()) {
-            val historyPick = (entry as? DetailEntry.History)?.let { h ->
-                state.sources.firstOrNull { sourceKey(it) == "${h.source}+${h.id}" }
-            }
-            val recordPick = state.sources
-                .mapNotNull { src -> state.playRecords[sourceKey(src)]?.let { rec -> src to rec.saveTime } }
-                .maxByOrNull { it.second }
-                ?.first
-            val pick = historyPick ?: recordPick ?: state.sources.first()
-            state = state.copy(selectedSourceKey = sourceKey(pick))
-        }
+    LaunchedEffect(state.sources, state.playRecords, state.sourcePicked, entry) {
+        val preferred = state.preferredSourceKey()
+        if (preferred != state.selectedSourceKey) state = state.copy(selectedSourceKey = preferred)
     }
 
     // 是否真正展示加载层（延迟 150ms，避免命中缓存时闪屏）
@@ -403,6 +391,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                     sources = ranked,
                     speedResults = HashMap(acc),
                     selectedSourceKey = winnerKey ?: state.selectedSourceKey,
+                    sourcePicked = winnerKey != null || state.sourcePicked,
                     speedTesting = false,
                 )
             } catch (e: CancellationException) {
@@ -495,19 +484,17 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     // 等淡出动画(240ms)结束、PlayerScreen 释放焦点后再请求。
     LaunchedEffect(playerLaunch == null) {
         if (playerLaunch == null && playerEverOpened) {
-            kotlinx.coroutines.delay(300)
-            try { primaryFocus.requestFocus() } catch (_: Exception) {}
-            // 退出播放页后整体重拉播放记录，使详情页「继续播放」进度与服务端一致。
-            // 播放页的保存/换源删记录均为 fire-and-forget（PlayProgressReporter），
-            // 故再略等其落库后重拉；整体替换天然覆盖多次换源（新源记录 + 被删旧源记录）。
-            kotlinx.coroutines.delay(400)
+            // 播放器退出前已等待最终保存。切到最后成功播放的源，失败的尝试不抢占进度。
             try {
                 val records = withContext(Dispatchers.IO) { Repositories.userData().getPlayRecords() }
-                state = state.copy(playRecords = records)
+                val refreshed = state.copy(playRecords = records, sourcePicked = false)
+                state = refreshed.copy(selectedSourceKey = refreshed.preferredSourceKey())
             } catch (e: Exception) { android.util.Log.w("DetailScreen", "退出播放页刷新播放记录失败", e) }
+            kotlinx.coroutines.delay(300)
+            try { primaryFocus.requestFocus() } catch (_: Exception) {}
         }
     }
-    fun launchPlayer(source: SearchResult, episode: Int, startMs: Long, totalMs: Long) {
+    fun launchPlayer(source: SearchResult, episode: Int, startMs: Long, totalMs: Long, fromAnotherSource: Boolean = false) {
         playerEverOpened = true
         val epIndex = episode.coerceIn(0, source.episodes.lastIndex.coerceAtLeast(0))
         playerLaunch = PlayerLaunch(
@@ -517,6 +504,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             selectedSourceKey = sourceKey(source),
             episodeIndex = epIndex,
             startPositionMs = startMs.coerceAtLeast(0),
+            fromAnotherSource = fromAnotherSource,
             durationMs = if (totalMs > 0L) totalMs else 45 * 60 * 1000L,
             tmdbRef = state.tmdbRef,
         )
@@ -558,9 +546,8 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     }
 
     val onDeleteRecord: () -> Unit = lam@{
-        val source = state.selectedSource ?: return@lam
-        val key = sourceKey(source)
-        val backup = state.playRecords[key] ?: return@lam
+        val backup = state.selectedPlayRecord ?: return@lam
+        val key = backup.sourceKey
         state = state.copy(playRecords = state.playRecords - key)
         // 删除后 hasRecord=false →「继续播放」「删除」两个按钮一并移除，承载焦点的「删除」按钮离开组合
         // 会让焦点悬空。删除后「播放」按钮接管 primaryFocus（见 DetailActionButtons），故重组稳定后把焦点
@@ -573,7 +560,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         }
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { Repositories.userData().deletePlayRecord(source.source, source.id) }
+                withContext(Dispatchers.IO) { Repositories.userData().deletePlayRecord(backup.source, backup.id) }
                 showToast("已删除播放记录")
             } catch (e: Exception) {
                 state = state.copy(playRecords = state.playRecords + (key to backup))
@@ -584,12 +571,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     val onContinue: () -> Unit = lam@{
         val source = state.selectedSource ?: return@lam
-        val rec = state.selectedPlayRecord
-        // PlayRecord.index 为 1 基集号（与详情按钮/卡片 "N/总" 显示一致）；
-        // 播放页 episodeIndex 为 0 基数组下标，故 -1。
-        val epIndex = ((rec?.index ?: 1) - 1).coerceAtLeast(0)
-        // PlayRecord.playTime/totalTime 单位为秒（MoonTV 约定），播放页用毫秒，故 ×1000。
-        launchPlayer(source, epIndex, (rec?.playTime ?: 0L) * 1000, (rec?.totalTime ?: 0L) * 1000)
+        val rec = state.selectedPlayRecord ?: return@lam
+        val resume = PlayProgress.resume(rec, sourceKey(source))
+        launchPlayer(source, rec.index - 1, resume.startMs, resume.recordedDurationMs, resume.fromAnotherSource)
     }
 
     val onPlay: () -> Unit = lam@{
@@ -600,112 +584,6 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             rec != null -> launchPlayer(source, 0, 0L, 0L)
             source.episodes.size > 1 -> state = state.copy(episodePickerVisible = true)
             else -> launchPlayer(source, 0, 0L, 0L)
-        }
-    }
-
-    // ==================== 迁移播放记录 ====================
-    // 候选 = 本片其他源（来自 state.sources，而非全局记录表）中有记录、且记录集号在当前源也存在的那些。
-    // 仅当前源无记录时才提供迁移；候选为空则不出现「迁移记录」按钮。
-    val migrateTarget = state.selectedSource
-    val migrateCandidates: List<PlayRecord> =
-        if (migrateTarget != null && state.selectedPlayRecord == null) {
-            val targetKey = sourceKey(migrateTarget)
-            val targetEpCount = migrateTarget.episodes.size.coerceAtLeast(1)
-            state.sources
-                .filter { sourceKey(it) != targetKey }
-                .mapNotNull { src -> state.playRecords[sourceKey(src)] }
-                .filter { rec -> rec.index in 1..targetEpCount } // 集号在当前源不存在则剔除
-                .distinctBy { "${it.source}+${it.id}" }
-                .sortedByDescending { it.saveTime }
-        } else emptyList()
-
-    var migratePickerVisible by remember { mutableStateOf(false) }
-    var migratePickerEverOpened by remember { mutableStateOf(false) }
-    var migrateDeleteRec by remember { mutableStateOf<PlayRecord?>(null) }
-    var migrateDeleteVisible by remember { mutableStateOf(false) }
-    var migrateDeleteEverOpened by remember { mutableStateOf(false) }
-
-    // 关闭回焦：CardContextMenu/ConfirmDialog 是 focusable Popup，关闭有 ~150ms 收起动画，期间 Popup 仍持
-    // 窗口焦点。必须等动画结束、Popup 移除后再 requestFocus，否则夺焦被吞（与 EpisodePickerDialog 同因，
-    // 只是它用立即移除的 Dialog、本处用带动画的 Popup，故延迟更长）。用状态驱动而非关闭回调，避免选中分支
-    // 的回焦与随后弹出的删除确认弹窗抢焦。
-    LaunchedEffect(migratePickerVisible) {
-        if (!migratePickerVisible && migratePickerEverOpened) {
-            kotlinx.coroutines.delay(220)
-            // 仅「取消选择」才手动回焦（仍无记录、也没要弹删除确认）；选中迁移由 onMigrateSelect 自行把焦点
-            // 交给「继续」并随后打开删除确认弹窗，此处放手以免抢焦。
-            if (state.selectedPlayRecord == null && !migrateDeleteVisible) {
-                try { primaryFocus.requestFocus() } catch (_: Exception) {}
-            }
-        }
-    }
-    LaunchedEffect(migrateDeleteVisible) {
-        if (!migrateDeleteVisible && migrateDeleteEverOpened) {
-            kotlinx.coroutines.delay(220)
-            // 删除确认关闭时当前源已有迁移记录，primaryFocus 已挂到「继续」按钮，回焦到它即可。
-            try { primaryFocus.requestFocus() } catch (_: Exception) {}
-        }
-    }
-
-    // 选中某条记录 → 立即写入当前源（乐观更新，使「继续」按钮与播放源列表即刻刷新）→ 落库成功后再问是否删原记录
-    val onMigrateSelect: (PlayRecord) -> Unit = lam@{ rec ->
-        val target = state.selectedSource ?: return@lam
-        val targetKey = sourceKey(target)
-        val migrated = PlayRecord(
-            id = target.id,
-            source = target.source,
-            title = state.heroInfo?.title?.takeIf { it.isNotBlank() } ?: rec.title,
-            sourceName = target.sourceName,
-            year = target.year.ifBlank { rec.year },
-            cover = target.poster.ifBlank { rec.cover },
-            index = rec.index.coerceIn(1, target.episodes.size.coerceAtLeast(1)),
-            totalEpisodes = target.episodes.size.coerceAtLeast(1),
-            playTime = rec.playTime,
-            totalTime = rec.totalTime,
-            saveTime = System.currentTimeMillis(),
-            searchTitle = state.heroInfo?.title?.takeIf { it.isNotBlank() } ?: rec.searchTitle,
-        )
-        state = state.copy(playRecords = state.playRecords + (targetKey to migrated))
-        // 迁移后当前源有记录 →「迁移记录」消失、「继续」接管 primaryFocus，重组稳定后把焦点改派给它
-        scope.launch {
-            repeat(8) {
-                kotlinx.coroutines.delay(30)
-                try { primaryFocus.requestFocus(); return@launch } catch (_: Exception) {}
-            }
-        }
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { Repositories.userData().savePlayRecord(migrated) }
-            } catch (e: Exception) {
-                // 回滚乐观记录会让承接焦点的「继续」按钮卸载；改派回主按钮槽位（此时复原为「播放/迁移」）
-                state = state.copy(playRecords = state.playRecords - targetKey)
-                showToast("迁移播放记录失败：${e.message ?: "未知错误"}")
-                repeat(8) {
-                    kotlinx.coroutines.delay(30)
-                    try { primaryFocus.requestFocus(); return@launch } catch (_: Exception) {}
-                }
-                return@launch
-            }
-            showToast("已迁移播放记录")
-            // 落库成功才追问是否删除原记录（失败时不应再诱导删源，避免数据双失）
-            migrateDeleteRec = rec
-            migrateDeleteEverOpened = true
-            migrateDeleteVisible = true
-        }
-    }
-
-    val onDeleteOriginalRecord: (PlayRecord) -> Unit = lam@{ rec ->
-        val key = "${rec.source}+${rec.id}"
-        val backup = state.playRecords[key] ?: return@lam
-        state = state.copy(playRecords = state.playRecords - key)
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { Repositories.userData().deletePlayRecord(rec.source, rec.id) }
-                showToast("已删除原记录")
-            } catch (e: Exception) {
-                state = state.copy(playRecords = state.playRecords + (key to backup))
-                showToast("删除原播放记录失败：${e.message ?: "未知错误"}")
-            }
         }
     }
 
@@ -806,9 +684,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                 ) {
                     // 操作按钮行：两种 hero 布局共用，故抽成 lambda 传入
                     val actionsRowContent: @Composable () -> Unit = {
-                            val hasRecord = state.selectedPlayRecord != null
-                            val hasSource = state.selectedSource != null
                             val record = state.selectedPlayRecord
+                            val hasRecord = record != null
+                            val hasSource = state.selectedSource != null
                             val epCount = state.selectedSource?.episodes?.size
                                 ?: record?.totalEpisodes ?: 1
                             Box(
@@ -836,9 +714,6 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                                 continueEpisode = if (record != null && epCount > 1 && record.index > 0) record.index else null,
                                 continueProgress = if (record != null && record.totalTime > 0L)
                                     (record.playTime.toFloat() / record.totalTime.toFloat()).coerceIn(0f, 1f) else 0f,
-                                // 当前源无记录、且本片其他源有可迁移记录时显示「迁移记录」
-                                showMigrate = hasSource && !hasRecord && migrateCandidates.isNotEmpty(),
-                                onMigrate = { migratePickerEverOpened = true; migratePickerVisible = true },
                             )
                             }
                     }
@@ -874,7 +749,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                             playRecords = state.playRecords,
                             progress = state.sourcesProgress,
                             complete = state.sourcesComplete,
-                            onSelect = { key -> state = state.copy(selectedSourceKey = key) },
+                            onSelect = { key -> state = state.copy(selectedSourceKey = key, sourcePicked = true) },
                             // 已是当前源时再按 OK：与主操作按钮一致——有记录则继续观看，否则播放（多集无记录走选集）
                             onPlaySelected = { if (state.selectedPlayRecord != null) onContinue() else onPlay() },
                             onSearch = { onGoToSearch(state.heroInfo?.title?.takeIf { it.isNotBlank() } ?: state.entry.title) },
@@ -941,35 +816,6 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             onDismiss = { summaryDialogVisible = false },
         )
 
-        // 迁移记录·第一步：选择要从哪条记录迁移（每行：源名 · 第 N 集 · 已看时长/总时长）
-        com.aitv.app.ui.CardContextMenu(
-            visible = migratePickerVisible,
-            title = "选择要迁移的记录",
-            items = migrateCandidates.map { rec ->
-                val epPart = if (rec.totalEpisodes > 1) "第 ${rec.index} 集 · " else ""
-                val timePart = if (rec.totalTime > 0L)
-                    "${formatClock(rec.playTime)}/${formatClock(rec.totalTime)}" else formatClock(rec.playTime)
-                com.aitv.app.ui.CardMenuItem(label = "${rec.sourceName} · $epPart$timePart") {
-                    onMigrateSelect(rec)
-                }
-            },
-            // 回焦由上方 LaunchedEffect(migratePickerVisible) 统一处理（需等 Popup 收起动画结束）
-            onClose = { migratePickerVisible = false },
-        )
-
-        // 迁移记录·第二步：迁移已完成，确认是否删除原记录（保留=两源各留一条；删除=真正「移动」）
-        com.aitv.app.ui.ConfirmDialog(
-            visible = migrateDeleteVisible,
-            title = "迁移完成",
-            message = "已迁移到当前源。是否删除原「${migrateDeleteRec?.sourceName ?: ""}」的播放记录？",
-            confirmLabel = "删除原记录",
-            cancelLabel = "保留原记录",
-            isDestructive = true,
-            onConfirm = { migrateDeleteRec?.let { onDeleteOriginalRecord(it) } },
-            // 回焦由上方 LaunchedEffect(migrateDeleteVisible) 统一处理
-            onCancel = { migrateDeleteVisible = false },
-        )
-
         // 播放页覆盖层：用 Dialog 建立独立焦点域（与 EpisodePickerDialog / SummaryDialog 同理）。
         // 详情根 Box 是 focusGroup(exit=Cancel)，作为兄弟节点的播放页无法被跨焦点组的 requestFocus
         // 夺焦（焦点进不去 → 方向键全失效）；Dialog 是独立窗口，焦点天然隔离，进度条 requestFocus 即生效。
@@ -1029,15 +875,6 @@ private fun ScrollDownHint(alpha: Float, modifier: Modifier = Modifier) {
             fontSize = 11.sp,
         )
     }
-}
-
-// 秒 → 时钟文案：<1h 显示 m:ss，≥1h 显示 h:mm:ss（迁移记录候选行的已看/总时长）
-private fun formatClock(seconds: Long): String {
-    val s = seconds.coerceAtLeast(0)
-    val h = s / 3600
-    val m = (s % 3600) / 60
-    val sec = s % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
 }
 
 @Composable

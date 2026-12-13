@@ -2,6 +2,7 @@ package com.aitv.app.screen.detail
 
 import com.aitv.app.model.BangumiDetails
 import com.aitv.app.model.DoubanMovieDetails
+import com.aitv.app.model.PlayHistory
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResult
 import com.aitv.app.model.SourceSpeed
@@ -22,6 +23,8 @@ data class DetailUiState(
     val sourcesProgress: SearchProgress? = null,
     val sourcesComplete: Boolean = false,
     val selectedSourceKey: String? = null,
+    // 用户手选或主动测速后，后到的搜索结果不能抢走选择。
+    val sourcePicked: Boolean = false,
     val playRecords: Map<String, PlayRecord> = emptyMap(),
     val favoriteKeys: Set<String> = emptySet(),
     val episodePickerVisible: Boolean = false,
@@ -36,8 +39,31 @@ data class DetailUiState(
     val selectedSource: SearchResult?
         get() = sources.firstOrNull { "${it.source}+${it.id}" == selectedSourceKey }
 
+    private val history by lazy { PlayHistory.Index(playRecords) }
+
+    private fun resumable(source: SearchResult): PlayRecord? =
+        history.find(source)?.takeIf { it.index in 1..source.episodes.size }
+
     val selectedPlayRecord: PlayRecord?
-        get() = selectedSourceKey?.let { playRecords[it] }
+        get() = selectedSource?.let(::resumable)
+
+    /** 首批搜索结果、历史记录、后续源到达顺序不固定，优先选最近实际播放过的源。 */
+    fun preferredSourceKey(): String? {
+        if (sourcePicked && selectedSource != null) return selectedSourceKey
+        val available = sources.filter { it.episodes.isNotEmpty() }
+        val original = (entry as? DetailEntry.History)?.let { item ->
+            available.firstOrNull { it.source == item.source && it.id == item.id }
+        }
+        // 同名的不同作品可能出现在同一组搜索结果里，先找用户点开的那条记录。
+        val saved = original?.let(::resumable) ?: available.mapNotNull(::resumable).maxByOrNull { it.saveTime }
+        if (saved != null) {
+            // 上次播放的源下架或缺集时，找一个确实有这一集的同片源。
+            val target = available.firstOrNull { sourceKey(it) == saved.sourceKey && resumable(it) == saved }
+                ?: available.firstOrNull { resumable(it) == saved }
+            if (target != null) return sourceKey(target)
+        }
+        return (original ?: selectedSource ?: available.firstOrNull() ?: sources.firstOrNull())?.let(::sourceKey)
+    }
 
     val isSelectedFavorite: Boolean
         get() = selectedSourceKey != null && selectedSourceKey in favoriteKeys

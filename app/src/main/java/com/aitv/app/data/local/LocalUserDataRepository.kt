@@ -2,6 +2,7 @@ package com.aitv.app.data.local
 
 import com.aitv.app.data.UserDataRepository
 import com.aitv.app.model.FavoriteItem
+import com.aitv.app.model.PlayHistory
 import com.aitv.app.model.PlayRecord
 
 /**
@@ -29,10 +30,8 @@ object LocalUserDataRepository : UserDataRepository {
         return listOf(item) + rest
     }
 
-    internal fun upsertPlayRecord(existing: Map<String, PlayRecord>, record: PlayRecord): Map<String, PlayRecord> {
-        val key = "${record.source}+${record.id}"
-        return existing.toMutableMap().apply { this[key] = record }
-    }
+    internal fun upsertPlayRecord(existing: Map<String, PlayRecord>, record: PlayRecord) =
+        PlayHistory.update(existing, record)
 
     /** ApiService.addFavorite 的 favoriteData Map 形态 → FavoriteItem。 */
     internal fun favoriteFromMap(source: String, id: String, data: Map<String, Any?>): FavoriteItem {
@@ -64,17 +63,21 @@ object LocalUserDataRepository : UserDataRepository {
         LocalStore.saveFavorites(next)
     }
 
-    override fun getPlayRecords(): Map<String, PlayRecord> = LocalStore.getPlayRecords()
+    // 旧版本可能已为同一影片存了多条记录。读取时去重，下次写入时再保存合并结果。
+    override fun getPlayRecords(): Map<String, PlayRecord> = PlayHistory.compact(LocalStore.getPlayRecords().values)
 
+    @Synchronized
     override fun savePlayRecord(record: PlayRecord) {
         LocalStore.savePlayRecords(upsertPlayRecord(LocalStore.getPlayRecords(), record))
     }
 
+    @Synchronized
     override fun deletePlayRecord(source: String, id: String) {
         val key = "$source+$id"
-        LocalStore.savePlayRecords(LocalStore.getPlayRecords() - key)
+        LocalStore.savePlayRecords(getPlayRecords() - key)
     }
 
+    @Synchronized
     override fun clearPlayRecords() {
         LocalStore.savePlayRecords(emptyMap())
     }

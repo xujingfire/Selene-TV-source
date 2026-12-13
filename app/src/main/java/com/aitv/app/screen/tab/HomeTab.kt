@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.aitv.app.model.VideoInfo
+import com.aitv.app.model.PlayHistory
 import com.aitv.app.model.toVideoInfo
 import com.aitv.app.data.Repositories
 import com.aitv.app.service.ApiResponse
@@ -214,11 +215,11 @@ fun HomeTab(
                 val favList = withContext(Dispatchers.IO) {
                     Repositories.userData().getFavorites()
                 }
+                val history = PlayHistory.Index(playRecordsMap)
                 val newFavs = favList.map { fav ->
-                    val key = "${fav.source}+${fav.id}"
-                    val matchedRecord = playRecordsMap[key]
+                    val matchedRecord = history.find(fav)
                     val videoInfo = fav.toVideoInfo()
-                    if (matchedRecord != null) {
+                    if (matchedRecord != null && matchedRecord.index in 1..fav.totalEpisodes) {
                         videoInfo.copy(index = matchedRecord.index)
                     } else {
                         videoInfo

@@ -83,12 +83,14 @@ data class AggregatedSearchResult(
     }
 }
 
+private val titleWhitespace = Regex("[\\s\\u3000]+")
+
 /**
  * 标题匹配归一化：删去全部空白字符（含半角/全角空格）后比较。
  * 使「钢铁侠」与「钢铁 侠」视为同一标题。所有标题相等判断都应走这里。
  */
 fun normalizeTitleForMatch(title: String): String =
-    title.replace(Regex("[\\s\\u3000]+"), "")
+    title.replace(titleWhitespace, "")
 
 /**
  * 两个标题删去全部空格后是否相同。

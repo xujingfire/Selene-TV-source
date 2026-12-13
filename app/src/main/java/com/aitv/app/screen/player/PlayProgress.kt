@@ -2,6 +2,7 @@ package com.aitv.app.screen.player
 
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResult
+import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.resolveEpisodeUrl
 import java.net.URLEncoder
 
@@ -19,7 +20,22 @@ object PlayProgress {
         return proxyUrl + URLEncoder.encode(url, "UTF-8")
     }
 
-    /** 由当前源 + 进度构造播放记录。play_time/total_time 单位为秒（MoonTV 约定）。 */
+    data class Resume(val startMs: Long, val fromAnotherSource: Boolean, val recordedDurationMs: Long)
+
+    /** 同一播放页里按集保存毫秒精度，使用该集最后一次有效播放的位置。 */
+    internal data class Position(val sourceKey: String, val originalMs: Long, val contentMs: Long) {
+        fun resume(target: String, originalOnly: AdTimeline? = null, durationMs: Long = 0L): Resume {
+            if (sourceKey == target) return Resume(originalMs, false, durationMs)
+            // 跨源按净进度接续。已经恢复原片的源需补回该源的广告时长。
+            return Resume(originalOnly?.toOriginalMs(contentMs) ?: contentMs, true, 0L)
+        }
+    }
+
+    fun resume(record: PlayRecord, target: String, originalOnly: AdTimeline? = null): Resume =
+        Position(record.sourceKey, record.playTime * 1000, (record.contentTime ?: record.playTime) * 1000)
+            .resume(target, originalOnly, record.totalTime * 1000)
+
+    /** 记录原片和净进度，单位均为秒。保留片源完整标题，避免详情页标题省略季数。 */
     fun buildRecord(
         source: SearchResult,
         title: String,
@@ -27,10 +43,11 @@ object PlayProgress {
         positionMs: Long,
         durationMs: Long,
         nowMs: Long = System.currentTimeMillis(),
+        contentPositionMs: Long = positionMs,
     ): PlayRecord = PlayRecord(
         id = source.id,
         source = source.source,
-        title = title,
+        title = source.title.ifBlank { title },
         sourceName = source.sourceName,
         year = source.year,
         cover = source.poster,
@@ -39,7 +56,9 @@ object PlayProgress {
         playTime = positionMs / 1000,
         totalTime = durationMs / 1000,
         saveTime = nowMs,
-        searchTitle = title,
+        searchTitle = source.title.ifBlank { title },
+        doubanId = source.doubanId?.takeIf { it > 0 },
+        contentTime = contentPositionMs / 1000,
     )
 
     /** 是否应保存：<1s 一律不存（含强制）；满 1s 后强制必存；否则需距上次≥10s 且位置有变化。 */
