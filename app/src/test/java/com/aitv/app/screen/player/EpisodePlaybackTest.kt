@@ -1,5 +1,6 @@
 package com.aitv.app.screen.player
 
+import com.aitv.app.service.AdSkipFailure
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.HlsTimelineSegment
 import com.aitv.app.service.PreparedPlayUrl
@@ -58,12 +59,14 @@ class EpisodePlaybackTest {
 
     @Test fun can_only_fall_back_once_and_preserves_proxy_and_position() = runBlocking {
         val loaded = EpisodePlayback.prepare(key, original, 13_000, false) { filtered }
+        assertEquals("已过滤 1 段疑似广告（10 秒）· 按 ↓ 打开菜单可恢复原片", loaded.filterMessage)
         assertEquals(10_000L, loaded.startMs)
         assertEquals(13_000L, loaded.restoreOriginal(0, hasStarted = false)!!.startMs)
         val restored = loaded.restoreOriginal(30_000, hasStarted = true)!!
         assertEquals(original, restored.prepared.playUrl)
         assertEquals(40_000L, restored.startMs)
         assertFalse(restored.canRestore)
+        assertNull(restored.filterMessage)
         assertNull(restored.restoreOriginal(0, hasStarted = false))
     }
 
@@ -78,7 +81,22 @@ class EpisodePlaybackTest {
     @Test fun filter_failure_plays_original_url() = runBlocking {
         val loaded = EpisodePlayback.prepare(key, original, 10_000, false) { error("offline") }
         assertEquals(original, loaded.prepared.playUrl)
+        assertEquals(AdSkipFailure.INTERNAL.message, loaded.filterMessage)
         assertFalse(loaded.canRestore)
+    }
+
+    @Test fun filter_timeout_explains_original_playback_only_for_this_load() = runBlocking {
+        val loaded = EpisodePlayback.prepare(key, original, 10_000, false) {
+            PreparedPlayUrl(it, failure = AdSkipFailure.LOAD_TIMEOUT)
+        }
+        assertEquals(AdSkipFailure.LOAD_TIMEOUT.message, loaded.filterMessage)
+        assertEquals(original, loaded.prepared.playUrl)
+        assertEquals(10_000L, loaded.startMs)
+        assertNull(loaded.restoreOriginal(0, hasStarted = false))
+        val clean = EpisodePlayback.prepare(key, original, 0, false) { PreparedPlayUrl(it) }
+        val disabled = EpisodePlayback.prepare(key.copy(index = 4), original, 0, false, filter = null)
+        assertNull(clean.filterMessage)
+        assertNull(disabled.filterMessage)
     }
 
     @Test fun cancelled_filter_cannot_start_stale_episode_even_if_it_swallows_cancellation() = runBlocking {

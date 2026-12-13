@@ -83,6 +83,8 @@ private const val NEXT_EPISODE_PREFETCH_DELAY_MS = 8_000L
 // 二次返回退出的确认窗口：首按弹 toast，窗口内再按才退出
 private const val BACK_EXIT_WINDOW_MS = 2_000L
 
+private class PlaybackNotice(val text: String, val warning: Boolean, val waitForStart: Boolean = true)
+
 /**
  * 全屏播放页（UI 外壳），布局参照 Apple TV 播放器：
  * 全幅画面 + 底部极简控制（大标题、纯白细进度条、左侧已播时间、右侧「结束时刻 · 剩余」）。
@@ -157,8 +159,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var pendingStartMs by remember { mutableLongStateOf(launch.startPositionMs) }
     var preparingPlaylist by remember { mutableStateOf(false) }
     var loadEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var adSkipBannerText by remember { mutableStateOf<String?>(null) }
-    var adSkipBannerTick by remember { mutableIntStateOf(0) }
+    var playbackNotice by remember { mutableStateOf<PlaybackNotice?>(null) }
 
     // 切集准备期间后端还指向旧集，不能用旧位置渲染新集或记进度。
     val playback = activePlayback
@@ -314,12 +315,21 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     fun restoreOriginal(automatic: Boolean) {
         val loaded = activePlayback ?: return
         val original = loaded.restoreOriginal(controller.positionMs, controller.hasStarted) ?: return
+        if (automatic) {
+            android.util.Log.w(
+                "AdSkipService",
+                "stage=playback fallback=original reason=player_error started=${controller.hasStarted}",
+            )
+        }
         val playWhenReady = automatic || !controller.hasStarted || controller.isPlaying || controller.isBuffering
         originalOnly[loaded.key] = loaded.prepared.timeline
         panelOpen = false
         loadPlayback(original, playWhenReady)
-        adSkipBannerText = if (automatic) "过滤版播放失败，已切回原片" else "本集已恢复原片"
-        adSkipBannerTick++
+        playbackNotice = PlaybackNotice(
+            if (automatic) "过滤版播放失败，已切回原片" else "本集已恢复原片",
+            warning = automatic,
+            waitForStart = playWhenReady,
+        )
         wake()
     }
 
@@ -332,7 +342,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         activePlayback = null
         pendingStartMs = startMs
         preparingPlaylist = filter
-        adSkipBannerText = null
+        playbackNotice = null
         loadEpisodeJob = scope.launch {
             val loaded = EpisodePlayback.prepare(
                 key = key,
@@ -344,11 +354,8 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             )
             preparingPlaylist = false
             loadPlayback(loaded)
-            if (loaded.canRestore) {
-                val prepared = loaded.prepared
-                val sec = ((prepared.removedDurationMs + 500L) / 1000L).coerceAtLeast(1L)
-                adSkipBannerText = "已过滤 ${prepared.removedRangeCount} 段疑似广告（${sec} 秒）· 按 ↓ 打开菜单可恢复原片"
-                adSkipBannerTick++
+            playbackNotice = loaded.filterMessage?.let {
+                PlaybackNotice(it, warning = loaded.prepared.failure != null)
             }
         }
     }
@@ -535,6 +542,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         if (playback.canRestore) {
             restoreOriginal(automatic = true)
         } else {
+            playbackNotice = null
             controlsVisible = true
             panelTab = PanelTab.Sources
             panelOpen = true
@@ -712,15 +720,19 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             skipAlphaAnim.animateTo(if (activeSegment != null) 1f else 0f, tween(if (activeSegment != null) 220 else 200))
         }
     }
-    val adSkipBannerAlpha = remember { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(adSkipBannerTick) {
-        if (adSkipBannerTick == 0) return@LaunchedEffect
+    // 同一句提示也按本次加载独立计时。缓冲时先显示，起播且在前台后才开始倒计时。
+    val notice = playbackNotice
+    val playbackBannerAlpha = remember(notice) { androidx.compose.animation.core.Animatable(0f) }
+    val bannerReady = notice?.waitForStart != true || controller.hasStarted
+    LaunchedEffect(notice, bannerReady, hostResumed) {
+        if (notice == null || !hostResumed) return@LaunchedEffect
         kotlinx.coroutines.withContext(fixedMotionScale) {
-            adSkipBannerAlpha.animateTo(1f, tween(180))
-            kotlinx.coroutines.delay(2800)
-            adSkipBannerAlpha.animateTo(0f, tween(260))
+            playbackBannerAlpha.animateTo(1f, tween(180))
+            if (!bannerReady) return@withContext
+            kotlinx.coroutines.delay(if (notice.warning) 4500L else 2800L)
+            playbackBannerAlpha.animateTo(0f, tween(260))
+            if (playbackNotice === notice) playbackNotice = null
         }
-        adSkipBannerText = null
     }
 
     Box(
@@ -814,7 +826,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 com.aitv.app.ui.MoonSpinner(size = 52.dp)
             }
         }
-        if (controller.error != null && playback != null && !playback.canRestore) {
+        if (notice == null && controller.error != null && playback != null && !playback.canRestore) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -826,11 +838,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 Text(text = "此源播放失败，请尝试换源", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.W600)
             }
         } else {
-            val bannerText = adSkipBannerText
-            if (bannerText != null && adSkipBannerAlpha.value > 0.001f) {
-                AdSkipBanner(
-                    text = bannerText,
-                    alpha = adSkipBannerAlpha.value,
+            if (notice != null && playbackBannerAlpha.value > 0.001f) {
+                PlaybackBanner(
+                    text = notice.text,
+                    warning = notice.warning,
+                    alpha = playbackBannerAlpha.value,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 40.dp),
@@ -1207,9 +1219,9 @@ internal fun BackExitHint(visible: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-/** 自动跳过中插广告时的顶部轻提示条（自绘胶囊，不抢焦点、不唤起控制条）。 */
+/** 换源和跳过广告时的顶部轻提示条（自绘胶囊，不抢焦点、不唤起控制条）。 */
 @Composable
-private fun AdSkipBanner(text: String, alpha: Float, modifier: Modifier = Modifier) {
+private fun PlaybackBanner(text: String, warning: Boolean, alpha: Float, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .graphicsLayer { this.alpha = alpha }
@@ -1223,7 +1235,7 @@ private fun AdSkipBanner(text: String, alpha: Float, modifier: Modifier = Modifi
             modifier = Modifier
                 .size(8.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF4CAF50)),
+                .background(if (warning) Color(0xFFFFB74D) else Color(0xFF4CAF50)),
         )
         Text(text = text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.W600)
     }

@@ -1,5 +1,6 @@
 package com.aitv.app.screen.player
 
+import com.aitv.app.service.AdSkipFailure
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.PreparedPlayUrl
 import kotlinx.coroutines.CancellationException
@@ -22,6 +23,14 @@ internal class EpisodePlayback private constructor(
     private val originalStartMs: Long,
 ) {
     val canRestore = prepared.removedSegmentCount > 0 && prepared.playUrl != originalUrl
+
+    val filterMessage: String?
+        get() {
+            prepared.failure?.let { return it.message }
+            if (!canRestore) return null
+            val sec = ((prepared.removedDurationMs + 500L) / 1000L).coerceAtLeast(1L)
+            return "已过滤 ${prepared.removedRangeCount} 段疑似广告（${sec} 秒）· 按 ↓ 打开菜单可恢复原片"
+        }
 
     /** 原片总长来自后端实际时长与已剪时长之和；详情页提供的历史总长已经是原片时长。 */
     fun originalProgress(
@@ -65,7 +74,7 @@ internal class EpisodePlayback private constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                null
+                PreparedPlayUrl(originalUrl, failure = AdSkipFailure.INTERNAL)
             } ?: PreparedPlayUrl(originalUrl)
             // 即使下游的阻塞调用吞掉取消信号，也不能让旧集覆盖新集。
             currentCoroutineContext().ensureActive()

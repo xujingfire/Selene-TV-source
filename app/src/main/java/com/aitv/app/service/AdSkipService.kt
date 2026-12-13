@@ -10,10 +10,21 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Request
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+
+enum class AdSkipFailure(val message: String) {
+    LOAD_TIMEOUT("广告过滤超时，播放列表加载过慢，已播放原片"),
+    LOAD_FAILED("广告过滤未能加载播放列表，已播放原片"),
+    INVALID_PLAYLIST("广告过滤未能解析播放列表，已播放原片"),
+    UNSUPPORTED("此播放列表暂不支持广告过滤，已播放原片"),
+    REVIEW_TIMEOUT("广告复核超时，已播放原片"),
+    PREPARE_TIMEOUT("广告过滤处理超时，已播放原片"),
+    REWRITE("过滤后的播放列表校验失败，已播放原片"),
+    LOCAL_SERVER("本地播放列表服务启动失败，已播放原片"),
+    INTERNAL("广告过滤出错，已播放原片"),
+}
 
 data class PreparedPlayUrl(
     val playUrl: String,
@@ -22,29 +33,28 @@ data class PreparedPlayUrl(
     val removedDurationMs: Long = 0L,
     val timeline: AdTimeline = AdTimeline(),
     val originalDurationMs: Long = 0L,
+    val failure: AdSkipFailure? = null,
 )
 
 /** 点播列表预处理。播放和下一集预分析共享同一份限时缓存，取消时绝不发布未完成的列表。 */
 object AdSkipService {
-    private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
     private const val MIN_SKIP_REMAINING_MS = 1_500L
     private const val SKIP_LEAD_MARGIN_MS = 300L
     internal const val PRE_SKIP_LEAD_MS = 600L
     internal const val REARM_BEFORE_START_MS = 3_000L
-    private const val UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+    private const val ANALYSIS_MS = 3_000L
+    private const val FOREGROUND_REVIEW_MS = 2_800L
+    private const val BACKGROUND_REVIEW_MS = 12_000L
     private val DIRECT_VIDEO_EXTS = listOf(".mp4", ".mkv", ".avi", ".flv", ".mov", ".webm")
-    private val client by lazy {
-        MediaHttp.httpClient.newBuilder().callTimeout(8L, TimeUnit.SECONDS).build()
-    }
+    private val loader by lazy { AdPlaylistLoader(MediaHttp.httpClient) }
 
-    private data class Playlist(val url: String, val content: String)
     private data class CacheEntry(val value: PreparedPlayUrl, val createdNanos: Long = System.nanoTime())
     private val cache = object : LinkedHashMap<String, CacheEntry>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?) = size > 16
     }
     private val locks = Array(32) { Mutex() }
     private val generation = AtomicInteger()
+    private val requestIds = AtomicInteger()
 
     internal fun isDirectVideoUrl(url: String): Boolean {
         val path = url.trim().substringBefore('?').substringBefore('#').lowercase()
@@ -69,74 +79,91 @@ object AdSkipService {
 
     private suspend fun prepare(playUrl: String, background: Boolean): PreparedPlayUrl = withContext(Dispatchers.IO) {
         val original = PreparedPlayUrl(playUrl)
+        val started = System.nanoTime()
+        val id = requestIds.incrementAndGet()
+        fun trace(event: String) {
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            // 只记录内部编号、阶段、耗时和结果，绝不输出 URL、签名或异常原文。
+            runCatching { Log.i("AdSkipService", "id=$id prefetch=$background elapsedMs=$elapsed $event") }
+        }
         if (playUrl.isBlank() || isDirectVideoUrl(playUrl) || !AppDataService.isAutoSkipAdEnabledSync()) {
+            trace("stage=skip reason=disabled_or_direct")
             return@withContext original
         }
         val revision = generation.get()
         val lock = locks[playUrl.hashCode().and(Int.MAX_VALUE) % locks.size]
-        try {
-            // 预分析可多等一会儿。前台等待播放列表和复核均有独立上限。
-            withTimeoutOrNull(if (background) 25_000L else 5_500L) {
+        trace("stage=start")
+        val result = try {
+            // 主清单重试成功后，仍须留足子清单加载、分析、复核与重写的时间。
+            val reviewMs = if (background) BACKGROUND_REVIEW_MS else FOREGROUND_REVIEW_MS
+            withTimeoutOrNull(AdPlaylistLoader.MAX_LOAD_MS + ANALYSIS_MS + reviewMs) {
                 lock.withLock {
+                    if (generation.get() != revision) return@withLock original
                     val cached = synchronized(cache) { cache[playUrl] }
-                    if (cached != null && System.nanoTime() - cached.createdNanos < TimeUnit.MINUTES.toNanos(90) &&
-                        (cached.value.removedSegmentCount == 0 || LocalM3u8Server.isEntryActive(cached.value.playUrl))
-                    ) return@withLock cached.value
-
-                    val playlist = withTimeoutOrNull(if (background) 10_000L else 2_500L) {
-                        fetchMediaPlaylist(playUrl)
-                    } ?: return@withLock original
-                    val result = filter(playlist, original, background, revision)
+                    if (cached != null) {
+                        val value = cached.value
+                        val filtered = value.removedSegmentCount > 0
+                        val ttl = if (filtered) TimeUnit.MINUTES.toNanos(90) else TimeUnit.SECONDS.toNanos(60)
+                        if (System.nanoTime() - cached.createdNanos < ttl &&
+                            (!filtered || LocalM3u8Server.isEntryActive(value.playUrl))) {
+                            trace("stage=cache hit=true")
+                            return@withLock value
+                        }
+                    }
+                    trace("stage=load")
+                    val media = when (val load = loader.load(playUrl, ::trace)) {
+                        is PlaylistLoad.Failed -> return@withLock original.copy(failure = load.failure)
+                        is PlaylistLoad.Media -> load
+                    }
+                    currentCoroutineContext().ensureActive()
+                    val prepared = filter(media, original, background, revision, ::trace)
                     currentCoroutineContext().ensureActive()
                     synchronized(cache) {
-                        if (generation.get() == revision) {
-                            cache[playUrl] = CacheEntry(result)
-                            result
-                        } else original
+                        if (generation.get() != revision) return@withLock original
+                        if (prepared.failure == null) cache[playUrl] = CacheEntry(prepared)
+                        prepared
                     }
                 }
-            } ?: original
+            } ?: original.copy(failure = AdSkipFailure.PREPARE_TIMEOUT)
         } catch (e: CancellationException) {
+            trace("stage=cancel")
             throw e
-        } catch (_: Exception) {
-            original
+        } catch (e: Exception) {
+            trace("stage=error type=${e.javaClass.simpleName}")
+            original.copy(failure = AdSkipFailure.INTERNAL)
         }
-    }
-
-    private suspend fun fetchMediaPlaylist(url: String): Playlist? {
-        suspend fun fetch(address: String): Playlist? {
-            val req = Request.Builder().url(address).header("User-Agent", UA)
-                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8").build()
-            return client.newCall(req).readAdResponse(MAX_PLAYLIST_BYTES) { bytes, resolved ->
-                val text = bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
-                if (text.trimStart().startsWith("#EXTM3U")) Playlist(resolved, text) else null
-            }
-        }
-        val top = fetch(url) ?: return null
-        val media = if (top.content.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-            if (HlsAdAnalyzer.hasExternalMediaTracks(top.content)) return null
-            val variant = HlsAdAnalyzer.extractBestVariantUrl(top.content, top.url) ?: return null
-            fetch(variant) ?: return null
-        } else top
-        return media.takeIf { HlsAdAnalyzer.isVodPlaylist(it.content) }
+        trace("stage=finish failure=${result.failure ?: "none"} removed=${result.removedSegmentCount} " +
+            "ranges=${result.removedRangeCount} durationMs=${result.removedDurationMs}")
+        result
     }
 
     private suspend fun filter(
-        media: Playlist,
+        media: PlaylistLoad.Media,
         original: PreparedPlayUrl,
         background: Boolean,
         revision: Int,
+        trace: (String) -> Unit,
     ): PreparedPlayUrl {
-        val (url, text) = media
-        val ranges = HlsAdAnalyzer.analyze(text, url).suspectedAdRanges
+        val url = media.url
+        val text = media.content
+        val report = HlsAdAnalyzer.analyze(text, url)
+        val ranges = report.suspectedAdRanges
+        trace("stage=analyze segments=${report.totalSegments} candidates=${ranges.size} " +
+            "repeated=${ranges.count { it.repeatedInsert }}")
+        currentCoroutineContext().ensureActive()
         val hasAi = AppDataService.hasAiVisionConfigSync()
         val useLibrary = AppDataService.isAdFingerprintEnabledSync()
         val canCheck = hasAi || (useLibrary && AdFingerprintStore.hasEntries())
         val probe = canCheck && AppDataService.isHiddenAdProbeEnabledSync()
-        if (!probe && ranges.none { it.confidence != AdConfidence.LOW }) return original
+        if (!probe && ranges.none { it.confidence != AdConfidence.LOW }) {
+            trace("stage=skip reason=no_candidates")
+            return original
+        }
 
         val segments = HlsAdAnalyzer.parseTimelineSegments(text, url)
-        if (segments.isEmpty() || segments.any { it.endMs <= it.startMs }) return original
+        if (segments.isEmpty() || segments.any { it.endMs <= it.startMs }) {
+            return original.copy(failure = AdSkipFailure.INVALID_PLAYLIST)
+        }
         val probes = if (probe) HlsAdAnalyzer.hiddenProbeIndices(segments, AdReview.MAX_PROBES, ranges) else emptyList()
         val keys = ConcurrentHashMap<String, ByteArray>()
         val learned = ConcurrentHashMap<Int, AdFingerprint>()
@@ -144,8 +171,8 @@ object AdSkipService {
         val requests = AtomicInteger()
         val budget = when {
             !canCheck -> 0L
-            background -> 12_000L
-            else -> 2_800L
+            background -> BACKGROUND_REVIEW_MS
+            else -> FOREGROUND_REVIEW_MS
         }
         val result = AdReview.decide(
             segments, ranges, probes, budget,
@@ -175,15 +202,18 @@ object AdSkipService {
                 frames.forEach { it.recycle() }
             }
         }
-        runCatching {
-            Log.i("AdSkipService", "prefetch=$background candidates=${ranges.size} probes=${probes.size} " +
-                "localHits=${hits.get()} aiAttempts=${requests.get()} timeout=${result.timedOut} removed=${result.removed.size}")
+        trace("stage=review probes=${probes.size} localHits=${hits.get()} aiAttempts=${requests.get()} " +
+            "reviewTimeout=${result.timedOut} removed=${result.removed.size}")
+        if (result.removed.isEmpty()) {
+            return if (result.timedOut) original.copy(failure = AdSkipFailure.REVIEW_TIMEOUT) else original
         }
-        if (result.removed.isEmpty()) return original
-        val stripped = HlsAdAnalyzer.stripSegments(text, url, result.removed)
-        if (stripped.removedSegmentCount != result.removed.size) return original
         currentCoroutineContext().ensureActive()
-        val localUrl = LocalM3u8Server.register(stripped.playlist) ?: return original
+        val stripped = HlsAdAnalyzer.stripSegments(text, url, result.removed)
+        if (stripped.removedSegmentCount != result.removed.size) return original.copy(failure = AdSkipFailure.REWRITE)
+        trace("stage=rewrite ranges=${stripped.removedRangeCount}")
+        currentCoroutineContext().ensureActive()
+        val localUrl = LocalM3u8Server.register(stripped.playlist)
+            ?: return original.copy(failure = AdSkipFailure.LOCAL_SERVER)
         // 仅保存通过三帧复核且最终确实过滤的样本。规则命中、单个隐藏疑点、指纹命中均不学习。
         AdFingerprintStore.rememberAll(
             learned.filterKeys { it in result.removed }.map { (index, fp) -> fp to segments[index].url },
