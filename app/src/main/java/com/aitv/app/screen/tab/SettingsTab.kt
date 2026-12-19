@@ -211,10 +211,15 @@ fun SettingsTab(
     var useFingerprints by remember { mutableStateOf(AppDataService.isAdFingerprintEnabledSync()) }
     var probeHiddenAds by remember { mutableStateOf(AppDataService.isHiddenAdProbeEnabledSync()) }
     var fingerprintCount by remember { mutableIntStateOf(0) }
+    var breakCount by remember { mutableIntStateOf(0) }
     var clearFingerprints by remember { mutableStateOf(false) }
     val clearFingerprintsFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        fingerprintCount = withContext(Dispatchers.IO) { AdFingerprintStore.count() }
+        val (clips, groups) = withContext(Dispatchers.IO) {
+            AdFingerprintStore.count() to AdFingerprintStore.breakCount()
+        }
+        fingerprintCount = clips
+        breakCount = groups
     }
     var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
     var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
@@ -455,7 +460,7 @@ fun SettingsTab(
                 )
                 SettingRow(
                     label = "本地广告指纹库",
-                    value = if (useFingerprints) "开启 · 已收录 ${fingerprintCount} 片" else "关闭",
+                    value = if (useFingerprints) "开启 · 已确认 $fingerprintCount 片 · 跨片候选 $breakCount 组" else "关闭",
                     onClick = {
                         useFingerprints = !useFingerprints
                         AppDataService.saveAdFingerprintEnabled(useFingerprints)
@@ -470,7 +475,8 @@ fun SettingsTab(
                     },
                 )
                 Text(
-                    text = "开启自动跳过后生效。配置 AI 后，复核会向所选接口发送低清截图，预分析和隐藏广告抽查可能增加流量及调用费用。指纹库只在本机保存特征。",
+                    text = "开启自动跳过后生效。指纹库在本机比对不同影片中的重复片段，只保存指纹和摘要，不保存原始片名和网址。" +
+                        "配置 AI 后，复核会向所选接口发送低清截图。预分析和隐藏广告抽查可能增加流量及调用费用。",
                     fontSize = 12.sp,
                     color = Color.LightGray,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -970,11 +976,12 @@ fun SettingsTab(
     ) { onClose ->
         ConfirmDialogContent(
             title = "清空本地广告指纹库",
-            message = "已收录的广告需要重新识别。确定清空吗？",
+            message = "将清空已确认的广告指纹和跨片候选记录，之后需要重新识别广告。确定清空吗？",
             onConfirm = {
                 coroutineScope.launch {
                     AdSkipService.clearFingerprints()
                     fingerprintCount = 0
+                    breakCount = 0
                     com.aitv.app.ui.MoonToast.show("本地广告指纹库已清空")
                 }
                 onClose()

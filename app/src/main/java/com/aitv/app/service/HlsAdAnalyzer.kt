@@ -400,7 +400,13 @@ object HlsAdAnalyzer {
         return probes.toList()
     }
 
-    fun analyze(m3u8Content: String, baseUrl: String): HlsAdReport {
+    fun analyze(m3u8Content: String, baseUrl: String): HlsAdReport = analyze(m3u8Content, baseUrl, null)
+
+    internal fun analyze(
+        m3u8Content: String,
+        baseUrl: String,
+        breaks: MutableList<CrossFilmAds.Break>?,
+    ): HlsAdReport {
         if (m3u8Content.isBlank()) {
             return emptyReport()
         }
@@ -501,6 +507,9 @@ object HlsAdAnalyzer {
                 val mainHost = main.groupingBy { it.host }.eachCount().maxBy { it.value }.key
                 val mainDir = main.groupingBy { it.dirPrefix }.eachCount().maxBy { it.value }.key
                 markRepeatedInserts(groups, durations, mainHost, mainDir, evidence)
+                if (breaks != null && mainHost.isNotBlank() && mainDir.isNotBlank()) {
+                    collectBreaks(groups, durations, mainHost, mainDir, breaks)
+                }
                 for ((g, group) in groups.withIndex()) {
                     val duration = durations[g]
                     if (!isShortRun(duration)) continue
@@ -788,6 +797,51 @@ object HlsAdAnalyzer {
             val rawUri = match.groupValues[1]
             val resolved = resolveUrl(rawUri, baseUrl)
             """URI="$resolved""""
+        }
+    }
+
+    /** 只观察夹在两段长正片之间的完整独立短片。片头、片尾、单片和同目录转场均不参与跨片学习。 */
+    private fun collectBreaks(
+        groups: List<List<SegmentInfo>>,
+        durations: List<Double>,
+        mainHost: String,
+        mainDir: String,
+        output: MutableList<CrossFilmAds.Break>,
+    ) {
+        val total = durations.sum()
+        if (total < 300.0 || groups.size < 3) return
+        fun isMovie(s: SegmentInfo) = s.host == mainHost && s.dirPrefix == mainDir
+        fun longMovie(i: Int) = durations[i] >= 60 && groups[i].all(::isMovie)
+        // 不使用清单 URL 作影片身份。代理、签名和插播位置可能随请求变化。
+        val media by lazy {
+            val start = groups.first { it.any(::isMovie) }.first(::isMovie)
+            val end = groups.last { it.any(::isMovie) }.last(::isMovie)
+            CrossFilmAds.mediaDigest(start.url, end.url)
+        }
+        var candidateSeconds = 0.0
+        for (i in 1 until groups.lastIndex) {
+            val group = groups[i]
+            if (group.size !in 2..AdReview.MAX_CHECKS || durations[i] !in 3.0..60.0 ||
+                durations[i] > total * 0.05 || !longMovie(i - 1) || !longMovie(i + 1)
+            ) continue
+            val first = group.first()
+            val last = group.last()
+            if (first.startMs < 120_000 || groups.last().last().endMs - last.endMs < 120_000 ||
+                first.host.isBlank() || first.dirPrefix.isBlank() || first.dirPrefix == mainDir ||
+                group.any { it.host != first.host || it.dirPrefix != first.dirPrefix } ||
+                group.drop(1).any { it.keyBefore != null } ||
+                (first.keyBefore != null && !first.keyBefore.equals("#EXT-X-KEY:METHOD=NONE", ignoreCase = true)) ||
+                group.distinctBy { it.url }.size != group.size
+            ) continue
+            // 多组候选合计也必须满足占比限制，不能用跨片规则绕过本片的重复插播保护。
+            candidateSeconds += durations[i]
+            if (output.size >= AdReview.MAX_CHECKS || candidateSeconds > total * 0.05) {
+                output.clear()
+                return
+            }
+            // 保留完整地址（包括大小写和查询串）、播放顺序和每片原始时长。绝不只按文件名匹配。
+            val fingerprint = CrossFilmAds.breakDigest(mainHost, group.map { it.url to it.durationSec })
+            output += CrossFilmAds.Break(first.index, last.index, fingerprint, media)
         }
     }
 

@@ -360,7 +360,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 startMs = startMs,
                 fromAnotherSource = fromAnotherSource,
                 recordedDurationMs = recordedDurationMs,
-                filter = if (filter) AdSkipService::prepareAdFreePlayUrl else null,
+                filter = if (filter) { url -> AdSkipService.prepareAdFreePlayUrl(url, launch.title) } else null,
             )
             preparingPlaylist = false
             loadPlayback(loaded)
@@ -407,7 +407,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         kotlinx.coroutines.delay(NEXT_EPISODE_PREFETCH_DELAY_MS)
         if (playback !== activePlayback || !controller.isPlaying || controller.isBuffering) return@LaunchedEffect
         try {
-            AdSkipService.prefetch(PlayProgress.buildPlayUrl(nextRawUrl, AppDataService.getM3u8ProxyUrl()))
+            AdSkipService.prefetch(PlayProgress.buildPlayUrl(nextRawUrl, AppDataService.getM3u8ProxyUrl()), launch.title)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

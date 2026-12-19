@@ -16,17 +16,23 @@ internal object AdFingerprintStore {
         val file = app?.let { File(it.noBackupFilesDir, "ad-fingerprints-v1.json") }
         AdFingerprintLibrary(file)
     }
+    // 结构观察和已确认的画面指纹分别保存，旧版指纹无需迁移。观察记录不能触发抽帧。
+    val breaks by lazy { AdBreakLibrary(app?.let { File(it.noBackupFilesDir, "ad-breaks-v1.json") }) }
 
     fun init(context: Context) { app = context.applicationContext }
     fun hasEntries(): Boolean = count() > 0
     fun hasDuration(durationMs: Long): Boolean = library.hasDuration(durationMs)
     fun count(): Int = library.count()
+    fun breakCount(): Int = breaks.count()
     fun match(signature: AdFingerprint): Boolean = library.match(signature)
     fun remember(signature: AdFingerprint, source: String) = library.remember(signature, source)
     fun rememberAll(samples: List<Pair<AdFingerprint, String>>, stillValid: () -> Boolean = { true }) {
         if (samples.isNotEmpty()) library.rememberAll(samples, stillValid)
     }
-    fun clear() = library.clear()
+    fun clear() {
+        library.clear()
+        breaks.clear()
+    }
 }
 
 internal class AdFingerprintLibrary(private val file: File?, private val capacity: Int = 256) {

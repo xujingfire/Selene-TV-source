@@ -19,7 +19,12 @@ internal object AdReview {
 
     enum class Timeout { CANDIDATES, PROBES }
 
-    data class Result(val removed: Set<Int>, val timeout: Timeout?) {
+    data class Result(
+        val removed: Set<Int>,
+        val timeout: Timeout?,
+        val verified: Map<Int, Boolean> = emptyMap(),
+        val exceedsLimit: Boolean = false,
+    ) {
         val timedOut get() = timeout != null
     }
 
@@ -123,11 +128,13 @@ internal object AdReview {
             } == true
         } == true
 
+        // 同一组的对应位置共用判定，包括否决。后续跨片学习也必须看到原始复核的否决。
+        for ((index, source) in sources) verified[source]?.let { verified[index] = it }
         val removed = mutableSetOf<Int>()
         for ((i, range) in candidates) {
             when (range.confidence) {
                 AdConfidence.HIGH -> if (verified[i] != false) removed += i
-                AdConfidence.MEDIUM -> if (verified[sources[i] ?: i] == true) removed += i
+                AdConfidence.MEDIUM -> if (verified[i] == true) removed += i
                 AdConfidence.LOW -> Unit
             }
         }
@@ -140,7 +147,8 @@ internal object AdReview {
         // 多条规则一起命中时再检查总量，避免整集被拆成许多小段后大面积误删。
         val duration = segments.lastOrNull()?.endMs ?: 0L
         val removedMs = removed.sumOf { segments[it].endMs - segments[it].startMs }
-        if (removedMs <= 0L || removedMs > duration / 5 || removedMs > 180_000L) removed.clear()
-        return Result(removed, if (complete) null else stage)
+        val exceedsLimit = removed.isNotEmpty() && (removedMs <= 0L || removedMs > duration / 5 || removedMs > 180_000L)
+        if (exceedsLimit) removed.clear()
+        return Result(removed, if (complete) null else stage, verified, exceedsLimit)
     }
 }

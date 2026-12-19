@@ -55,7 +55,27 @@ object AdSkipService {
         class Vision(val jpeg: String, val signature: AdFingerprint?) : Sample
     }
 
-    private data class CacheEntry(val value: PreparedPlayUrl, val createdNanos: Long = System.nanoTime())
+    private class CacheEntry(
+        val value: PreparedPlayUrl,
+        val titleDigest: String?,
+        var pending: CrossFilmAds.Update?,
+    ) {
+        val createdNanos = System.nanoTime()
+        private var breakVersion = pending?.version
+
+        fun current(title: String?) = title == titleDigest &&
+            (breakVersion == null || breakVersion == AdFingerprintStore.breaks.version)
+
+        // 与同地址的准备过程共用互斥锁。预分析可以读库，首次前台使用时才记录作品。
+        fun record(revision: Int): Boolean {
+            val update = pending ?: return true
+            breakVersion = AdFingerprintStore.breaks.rememberAll(update.observations, update.rejected, update.version) {
+                generation.get() == revision
+            } ?: return false
+            pending = null
+            return true
+        }
+    }
     private val cache = object : LinkedHashMap<String, CacheEntry>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?) = size > 16
     }
@@ -78,13 +98,14 @@ object AdSkipService {
         AdFingerprintStore.clear()
     }
 
-    suspend fun prefetch(playUrl: String) {
-        if (AppDataService.isAdPrefetchEnabledSync()) prepare(playUrl, background = true)
+    suspend fun prefetch(playUrl: String, title: String = "") {
+        if (AppDataService.isAdPrefetchEnabledSync()) prepare(playUrl, title, background = true)
     }
 
-    suspend fun prepareAdFreePlayUrl(playUrl: String): PreparedPlayUrl = prepare(playUrl, background = false)
+    suspend fun prepareAdFreePlayUrl(playUrl: String, title: String = ""): PreparedPlayUrl =
+        prepare(playUrl, title, background = false)
 
-    private suspend fun prepare(playUrl: String, background: Boolean): PreparedPlayUrl = withContext(Dispatchers.IO) {
+    private suspend fun prepare(playUrl: String, title: String, background: Boolean): PreparedPlayUrl = withContext(Dispatchers.IO) {
         val original = PreparedPlayUrl(playUrl)
         val started = System.nanoTime()
         val id = requestIds.incrementAndGet()
@@ -98,6 +119,7 @@ object AdSkipService {
             return@withContext original
         }
         val revision = generation.get()
+        val titleDigest = if (AppDataService.isAdFingerprintEnabledSync()) CrossFilmAds.titleDigest(title) else null
         val lock = locks[playUrl.hashCode().and(Int.MAX_VALUE) % locks.size]
         trace("stage=start")
         val result = try {
@@ -107,14 +129,18 @@ object AdSkipService {
                 lock.withLock {
                     if (generation.get() != revision) return@withLock original
                     val cached = synchronized(cache) { cache[playUrl] }
-                    if (cached != null) {
+                    if (cached != null && cached.current(titleDigest)) {
                         val value = cached.value
                         val filtered = value.removedSegmentCount > 0
                         val ttl = if (filtered) TimeUnit.MINUTES.toNanos(90) else TimeUnit.SECONDS.toNanos(60)
                         if (System.nanoTime() - cached.createdNanos < ttl &&
                             (!filtered || LocalM3u8Server.isEntryActive(value.playUrl))) {
-                            trace("stage=cache hit=true")
-                            return@withLock value
+                            currentCoroutineContext().ensureActive()
+                            if (background || cached.record(revision)) {
+                                if (generation.get() != revision) return@withLock original
+                                trace("stage=cache hit=true")
+                                return@withLock value
+                            }
                         }
                     }
                     trace("stage=load")
@@ -123,12 +149,20 @@ object AdSkipService {
                         is PlaylistLoad.Media -> load
                     }
                     currentCoroutineContext().ensureActive()
-                    val prepared = filter(media, original, background, revision, ::trace)
+                    val crossFilm = titleDigest?.let { CrossFilmAds(it, AdFingerprintStore.breaks) }
+                    val prepared = filter(media, original, background, revision, crossFilm, ::trace)
+                    currentCoroutineContext().ensureActive()
+                    val complete = prepared.failure == null && !prepared.reviewTimedOut
+                    // 即使另一个切片或可选抽查超时，已经明确判否的记录也要撤销。
+                    val update = crossFilm?.pending?.let { if (complete) it else it.copy(observations = emptyList()) }
+                    val entry = CacheEntry(prepared, titleDigest, update)
+                    val current = if (background) entry.current(titleDigest) else entry.record(revision)
                     currentCoroutineContext().ensureActive()
                     synchronized(cache) {
                         if (generation.get() != revision) return@withLock original
+                        if (!current && (crossFilm?.hits ?: 0) > 0) return@withLock original
                         // 抽查超时可以静默起播，但不能用未完成的预分析覆盖下次正式复核。
-                        if (prepared.failure == null && !prepared.reviewTimedOut) cache[playUrl] = CacheEntry(prepared)
+                        if (complete && current) cache[playUrl] = entry
                         prepared
                     }
                 }
@@ -150,21 +184,22 @@ object AdSkipService {
         original: PreparedPlayUrl,
         background: Boolean,
         revision: Int,
+        crossFilm: CrossFilmAds?,
         trace: (String) -> Unit,
     ): PreparedPlayUrl {
         val url = media.url
         val text = media.content
         val analysisStarted = System.nanoTime()
-        val report = HlsAdAnalyzer.analyze(text, url)
-        val ranges = report.suspectedAdRanges
-        trace("stage=analyze tookMs=${adElapsedMs(analysisStarted)} segments=${report.totalSegments} candidates=${ranges.size} " +
-            "repeated=${ranges.count { it.repeatedInsert }}")
+        val report = HlsAdAnalyzer.analyze(text, url, crossFilm?.candidates)
+        val suspected = report.suspectedAdRanges
+        trace("stage=analyze tookMs=${adElapsedMs(analysisStarted)} segments=${report.totalSegments} candidates=${suspected.size} " +
+            "repeated=${suspected.count { it.repeatedInsert }}")
         currentCoroutineContext().ensureActive()
         val hasAi = AppDataService.hasAiVisionConfigSync()
         val useLibrary = AppDataService.isAdFingerprintEnabledSync()
         val canCheck = hasAi || (useLibrary && AdFingerprintStore.hasEntries())
         val probe = canCheck && AppDataService.isHiddenAdProbeEnabledSync()
-        if (!probe && ranges.none { it.confidence != AdConfidence.LOW }) {
+        if (!probe && suspected.none { it.confidence != AdConfidence.LOW }) {
             trace("stage=skip reason=no_candidates")
             return original
         }
@@ -173,6 +208,8 @@ object AdSkipService {
         if (segments.isEmpty() || segments.any { it.endMs <= it.startMs }) {
             return original.copy(failure = AdSkipFailure.INVALID_PLAYLIST)
         }
+        val ranges = crossFilm?.applyTo(suspected, segments) ?: suspected
+        if (crossFilm != null) trace("stage=cross_film candidates=${crossFilm.candidates.size} hits=${crossFilm.hits}")
         val probes = if (probe) HlsAdAnalyzer.hiddenProbeIndices(segments, AdReview.MAX_PROBES, ranges) else emptyList()
         val lowRam = AppDataService.isLowRamDeviceSync()
         val clips = FrameWatermarkDetector.newAdSegmentLoader(lowRam)
@@ -228,6 +265,7 @@ object AdSkipService {
             }
         }
         val reviewMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reviewStarted)
+        crossFilm?.reviewed(result)
         trace("stage=review tookMs=$reviewMs budgetMs=$budget probes=${probes.size} lowRam=$lowRam " +
             "samples=${samples.get()} localHits=${hits.get()} " +
             "aiAttempts=${requests.get()} reviewTimeout=${result.timedOut} timeoutStage=${result.timeout ?: "none"} " +
