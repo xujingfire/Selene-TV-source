@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -15,7 +17,11 @@ internal object AdReview {
     const val MAX_PROBES = 3
     private const val MAX_HIDDEN_NEIGHBORS = 3
 
-    data class Result(val removed: Set<Int>, val timedOut: Boolean)
+    enum class Timeout { CANDIDATES, PROBES }
+
+    data class Result(val removed: Set<Int>, val timeout: Timeout?) {
+        val timedOut get() = timeout != null
+    }
 
     suspend fun decide(
         segments: List<HlsTimelineSegment>,
@@ -23,6 +29,7 @@ internal object AdReview {
         probes: List<Int> = emptyList(),
         timeoutMs: Long = 0,
         concurrency: Int = 3,
+        probeTimeoutMs: Long = timeoutMs,
         check: suspend (Int) -> Boolean? = { null },
     ): Result {
         val candidates = mutableMapOf<Int, AdTimeRange>()
@@ -48,7 +55,10 @@ internal object AdReview {
                 async {
                     gate.withPermit {
                         try {
-                            check(index)?.let { verified[index] = it }
+                            currentCoroutineContext().ensureActive()
+                            val verdict = check(index)
+                            currentCoroutineContext().ensureActive()
+                            if (verdict != null) verified[index] = verdict
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -58,8 +68,8 @@ internal object AdReview {
                 }
             }.awaitAll()
         }
-        val complete = timeoutMs <= 0 || withTimeoutOrNull(timeoutMs) {
-            review(targets + anchors)
+        suspend fun reviewProbes() {
+            review(anchors)
             // 无标记插播仅从已确认的采样点向两侧探测，遇到正片或未知就停止。
             var edges = anchors.filter { verified[it] == true }.flatMap { listOf(it to -1, it to 1) }
             for (step in 1..MAX_HIDDEN_NEIGHBORS) {
@@ -69,7 +79,18 @@ internal object AdReview {
                 review(next.map { it.first })
                 edges = next.filter { (i, _) -> verified[i] == true }
             }
-            true
+        }
+        // 先处理清单里真正可疑的切片。抽查和邻片扩展只能用总时限内的剩余时间，
+        // 避免可选抽查占用候选名额，或在候选已全部判否后触发原片回退提示。
+        var stage = Timeout.CANDIDATES
+        val complete = timeoutMs <= 0 || withTimeoutOrNull(timeoutMs) {
+            if (targets.isNotEmpty()) review(targets)
+            stage = Timeout.PROBES
+            if (anchors.isEmpty() || attempted.size >= MAX_CHECKS) return@withTimeoutOrNull true
+            withTimeoutOrNull(probeTimeoutMs) {
+                reviewProbes()
+                true
+            } == true
         } == true
 
         val removed = mutableSetOf<Int>()
@@ -90,6 +111,6 @@ internal object AdReview {
         val duration = segments.lastOrNull()?.endMs ?: 0L
         val removedMs = removed.sumOf { segments[it].endMs - segments[it].startMs }
         if (removedMs <= 0L || removedMs > duration / 5 || removedMs > 180_000L) removed.clear()
-        return Result(removed, !complete)
+        return Result(removed, if (complete) null else stage)
     }
 }

@@ -34,6 +34,7 @@ data class PreparedPlayUrl(
     val timeline: AdTimeline = AdTimeline(),
     val originalDurationMs: Long = 0L,
     val failure: AdSkipFailure? = null,
+    internal val reviewTimedOut: Boolean = false,
 )
 
 /** 点播列表预处理。播放和下一集预分析共享同一份限时缓存，取消时绝不发布未完成的列表。 */
@@ -43,10 +44,16 @@ object AdSkipService {
     internal const val PRE_SKIP_LEAD_MS = 600L
     internal const val REARM_BEFORE_START_MS = 3_000L
     private const val ANALYSIS_MS = 3_000L
-    private const val FOREGROUND_REVIEW_MS = 2_800L
+    private const val FOREGROUND_REVIEW_MS = 8_000L
+    private const val FOREGROUND_PROBE_MS = 2_800L
     private const val BACKGROUND_REVIEW_MS = 12_000L
     private val DIRECT_VIDEO_EXTS = listOf(".mp4", ".mkv", ".avi", ".flv", ".mov", ".webm")
     private val loader by lazy { AdPlaylistLoader(MediaHttp.httpClient) }
+
+    private sealed interface Sample {
+        data object LocalMatch : Sample
+        class Vision(val jpeg: String, val signature: AdFingerprint?) : Sample
+    }
 
     private data class CacheEntry(val value: PreparedPlayUrl, val createdNanos: Long = System.nanoTime())
     private val cache = object : LinkedHashMap<String, CacheEntry>(16, 0.75f, true) {
@@ -120,7 +127,8 @@ object AdSkipService {
                     currentCoroutineContext().ensureActive()
                     synchronized(cache) {
                         if (generation.get() != revision) return@withLock original
-                        if (prepared.failure == null) cache[playUrl] = CacheEntry(prepared)
+                        // 抽查超时可以静默起播，但不能用未完成的预分析覆盖下次正式复核。
+                        if (prepared.failure == null && !prepared.reviewTimedOut) cache[playUrl] = CacheEntry(prepared)
                         prepared
                     }
                 }
@@ -174,38 +182,51 @@ object AdSkipService {
             background -> BACKGROUND_REVIEW_MS
             else -> FOREGROUND_REVIEW_MS
         }
+        val reviewStarted = System.nanoTime()
         val result = AdReview.decide(
             segments, ranges, probes, budget,
-            concurrency = if (AppDataService.isLowRamDeviceSync() || background) 1 else 3,
+            concurrency = if (background) 1 else 3,
+            probeTimeoutMs = if (background) budget else FOREGROUND_PROBE_MS,
         ) { index ->
             val segment = segments[index]
             val duration = segment.endMs - segment.startMs
             if (!hasAi && !AdFingerprintStore.hasDuration(duration)) return@decide null
-            val (frames, bytes) = FrameWatermarkDetector.sampleAdSegment(segment, keys) ?: return@decide null
-            try {
-                currentCoroutineContext().ensureActive()
+            val sample = FrameWatermarkDetector.sampleAdSegment(segment, keys) { frames, bytes ->
                 val signature = if (useLibrary) {
                     val audio = AdFingerprint.audioFromSegment(bytes)
                     AdFingerprint.create(frames, audio, duration)
                 } else null
-                if (signature != null && AdFingerprintStore.match(signature)) {
-                    hits.incrementAndGet()
-                    return@decide true
+                when {
+                    signature != null && AdFingerprintStore.match(signature) -> Sample.LocalMatch
+                    hasAi -> Sample.Vision(AiVisionService.encodeAdSegment(frames), signature)
+                    else -> null
                 }
-                if (!hasAi || generation.get() != revision) return@decide null
-                currentCoroutineContext().ensureActive()
-                requests.incrementAndGet()
-                val ad = AiVisionService.isAdSegment(frames)
-                if (ad == true && signature != null) learned[index] = signature
-                ad
-            } finally {
-                frames.forEach { it.recycle() }
+            } ?: return@decide null
+            currentCoroutineContext().ensureActive()
+            if (generation.get() != revision) return@decide null
+            when (sample) {
+                Sample.LocalMatch -> {
+                    hits.incrementAndGet()
+                    true
+                }
+                is Sample.Vision -> {
+                    requests.incrementAndGet()
+                    val ad = AiVisionService.isAdSegment(sample.jpeg)
+                    currentCoroutineContext().ensureActive()
+                    if (ad == true && sample.signature != null) learned[index] = sample.signature
+                    ad
+                }
             }
         }
-        trace("stage=review probes=${probes.size} localHits=${hits.get()} aiAttempts=${requests.get()} " +
-            "reviewTimeout=${result.timedOut} removed=${result.removed.size}")
+        val reviewMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reviewStarted)
+        trace("stage=review tookMs=$reviewMs budgetMs=$budget probes=${probes.size} localHits=${hits.get()} " +
+            "aiAttempts=${requests.get()} reviewTimeout=${result.timedOut} timeoutStage=${result.timeout ?: "none"} " +
+            "removed=${result.removed.size}")
         if (result.removed.isEmpty()) {
-            return if (result.timedOut) original.copy(failure = AdSkipFailure.REVIEW_TIMEOUT) else original
+            return original.copy(
+                failure = if (result.timeout == AdReview.Timeout.CANDIDATES) AdSkipFailure.REVIEW_TIMEOUT else null,
+                reviewTimedOut = result.timedOut,
+            )
         }
         currentCoroutineContext().ensureActive()
         val stripped = HlsAdAnalyzer.stripSegments(text, url, result.removed)
@@ -221,6 +242,7 @@ object AdSkipService {
         return PreparedPlayUrl(
             localUrl, stripped.removedSegmentCount, stripped.removedRangeCount, stripped.removedDurationMs,
             AdTimeline.fromRemoved(segments, result.removed), segments.last().endMs,
+            reviewTimedOut = result.timedOut,
         )
     }
 

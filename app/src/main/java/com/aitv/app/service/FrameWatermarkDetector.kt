@@ -6,6 +6,8 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -279,30 +281,47 @@ object FrameWatermarkDetector {
         return bytes
     }
 
-    /** 复核只用完整分片，截断的数据无法代表切片尾部。调用方在 finally 中回收三帧。 */
-    internal suspend fun sampleAdSegment(
+    // 低内存电视只允许一组本地解码器工作，前台和下一集预分析共用这把锁。
+    private val lowRamDecoder = Mutex()
+
+    internal suspend fun <T> withDecoder(lowRam: Boolean, block: suspend () -> T): T =
+        if (lowRam) lowRamDecoder.withLock { block() } else block()
+
+    /** 下载完整分片后才占用解码器。回调只生成指纹和待发送的图片，返回前回收三帧。 */
+    internal suspend fun <T> sampleAdSegment(
         segment: HlsTimelineSegment,
         keys: MutableMap<String, ByteArray>,
-    ): Pair<List<Bitmap>, ByteArray>? {
+        process: (List<Bitmap>, ByteArray) -> T?,
+    ): T? {
         val durationMs = segment.endMs - segment.startMs
         if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED || durationMs !in 500L..30_000L) return null
         suspend fun fetch(url: String, maxBytes: Int): ByteArray? {
             val req = Request.Builder().url(url).header("User-Agent", UA).build()
             return segmentClient.newCall(req).readAdResponse(maxBytes) { bytes, _ -> bytes }
         }
-        val limit = if (AppDataService.isLowRamDeviceSync()) 2 else 4
+        val lowRam = AppDataService.isLowRamDeviceSync()
+        val limit = if (lowRam) 2 else 4
         val raw = fetch(segment.url, limit * SEGMENT_FRAME_BYTE_BUDGET) ?: return null
-        val plain = if (segment.keyMethod == HlsDecryptor.Method.AES_128) {
+        val key = if (segment.keyMethod == HlsDecryptor.Method.AES_128) {
             val uri = segment.keyUri ?: return null
-            val key = keys[uri] ?: fetch(uri, 16)?.takeIf { it.size == 16 }?.also { keys[uri] = it }
+            keys[uri] ?: fetch(uri, 16)?.takeIf { it.size == 16 }?.also { keys[uri] = it }
                 ?: return null
-            HlsDecryptor.decryptCbc(raw, key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
-        } else raw
-        val bytes = trimToMpegTsSync(plain)
-        if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) return null
-        currentCoroutineContext().ensureActive()
-        val frames = AdFrameDecoder.decode(bytes, durationMs) ?: return null
-        return frames to bytes
+        } else null
+        return withDecoder(lowRam) {
+            currentCoroutineContext().ensureActive()
+            val plain = if (key == null) raw else {
+                HlsDecryptor.decryptCbc(raw, key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
+            }
+            val bytes = trimToMpegTsSync(plain)
+            if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) return@withDecoder null
+            val frames = AdFrameDecoder.decode(bytes, durationMs) ?: return@withDecoder null
+            try {
+                currentCoroutineContext().ensureActive()
+                process(frames, bytes)
+            } finally {
+                frames.forEach { it.recycle() }
+            }
+        }
     }
 
     /**

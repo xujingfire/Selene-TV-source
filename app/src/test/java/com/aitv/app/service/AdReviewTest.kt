@@ -1,8 +1,14 @@
 package com.aitv.app.service
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -48,7 +54,88 @@ class AdReviewTest {
             if (it == 10) false else { delay(5000); true }
         }
         assertTrue(result.timedOut)
+        assertEquals(AdReview.Timeout.CANDIDATES, result.timeout)
         assertEquals(setOf(11), result.removed)
+    }
+
+    @Test
+    fun probe_timeout_after_negative_verdict_is_not_a_candidate_timeout() = runBlocking {
+        val checked = mutableListOf<Int>()
+        val result = AdReview.decide(segments, listOf(candidate(10, 10)), probes = listOf(80),
+            timeoutMs = 2_000, probeTimeoutMs = 150) { index ->
+            checked += index
+            if (index == 10) {
+                delay(200) // 候选不受抽查的小预算限制。
+                false
+            } else awaitCancellation()
+        }
+        assertEquals(listOf(10, 80), checked)
+        assertEquals(AdReview.Timeout.PROBES, result.timeout)
+        assertTrue(result.removed.isEmpty())
+    }
+
+    @Test
+    fun stalled_hidden_neighbors_do_not_turn_a_single_hit_into_an_ad() = runBlocking {
+        val result = AdReview.decide(segments, emptyList(), probes = listOf(80),
+            timeoutMs = 1_500, probeTimeoutMs = 150) {
+            if (it == 80) true else awaitCancellation()
+        }
+        assertEquals(AdReview.Timeout.PROBES, result.timeout)
+        assertTrue(result.removed.isEmpty())
+    }
+
+    @Test
+    fun probes_cannot_compete_with_unfinished_candidates() = runBlocking {
+        val checked = mutableListOf<Int>()
+        val result = AdReview.decide(segments, listOf(candidate(10, 10)), probes = listOf(80),
+            timeoutMs = 150, concurrency = 3) {
+            checked += it
+            awaitCancellation()
+        }
+        assertEquals(listOf(10), checked)
+        assertEquals(AdReview.Timeout.CANDIDATES, result.timeout)
+        assertTrue(result.removed.isEmpty())
+    }
+
+    @Test
+    fun low_ram_decoder_is_exclusive_but_does_not_block_network_waits() = runBlocking {
+        var decoding = 0
+        var waitingForAi = 0
+        val ready = CompletableDeferred<Unit>()
+        val result = withTimeout(2_000) {
+            AdReview.decide(segments, listOf(candidate(20, 22)), timeoutMs = 1_500) {
+                FrameWatermarkDetector.withDecoder(lowRam = true) {
+                    assertEquals(1, ++decoding)
+                    yield()
+                    decoding--
+                }
+                if (++waitingForAi == 3) ready.complete(Unit)
+                ready.await()
+                true
+            }
+        }
+        assertEquals(3, waitingForAi)
+        assertEquals(setOf(20, 21, 22), result.removed)
+        assertFalse(result.timedOut)
+    }
+
+    @Test
+    fun cancelling_a_decode_releases_the_shared_slot() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val first = async {
+            FrameWatermarkDetector.withDecoder(lowRam = true) {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        withTimeout(2_000) {
+            started.await()
+            val second = async { FrameWatermarkDetector.withDecoder(lowRam = true) { true } }
+            yield()
+            assertFalse(second.isCompleted)
+            first.cancelAndJoin()
+            assertTrue(second.await())
+        }
     }
 
     @Test(expected = CancellationException::class)
