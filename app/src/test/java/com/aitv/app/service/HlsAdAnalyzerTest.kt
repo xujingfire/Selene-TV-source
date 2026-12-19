@@ -75,10 +75,27 @@ class HlsAdAnalyzerTest {
                 12 -> "adventure_12.ts"
                 13 -> "s13.ts?sign=guanggao"
                 14 -> "s14.ts?next=https%3A%2F%2Ffoo%2Fad%2F"
+                15 -> "gG74tqvh.ts"
+                16 -> "aD9p8rtB.ts"
                 else -> "s$it.ts"
             }
         }
         assertFalse(HlsAdAnalyzer.analyze(playlist, "https://casino.example/main.m3u8").hasAd)
+    }
+
+    @Test
+    fun numbered_ad_tokens_still_match_at_path_boundaries() {
+        val playlist = episode {
+            when (it) {
+                12 -> "gg74.ts"
+                20 -> "aDv9/s1.ts"
+                25 -> "s-gg42_1.ts"
+                else -> "s$it.ts"
+            }
+        }
+        val ranges = HlsAdAnalyzer.analyze(playlist, baseUrl).suspectedAdRanges
+        assertEquals(listOf(12, 20, 25), ranges.map { it.startSegmentIndex })
+        assertTrue(ranges.all { it.confidence == AdConfidence.MEDIUM })
     }
 
     @Test

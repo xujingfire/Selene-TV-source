@@ -33,7 +33,7 @@ internal class AdFingerprint private constructor(
     }
 
     companion object {
-        fun create(frames: List<Bitmap>, audio: Long?, durationMs: Long): AdFingerprint? {
+        fun create(frames: List<Bitmap>, durationMs: Long, audio: () -> Long?): AdFingerprint? {
             if (frames.size != 3) return null
             val hashes = frames.map { frame ->
                 if (frame.isRecycled) return null
@@ -46,7 +46,10 @@ internal class AdFingerprint private constructor(
                 }
                 perceptualHash(pixels) ?: return null
             }
-            return fromHashes(hashes, audio, durationMs)
+            // 三帧过于相似时不会学习或匹配，省去第二次创建提取器和音频解码器。
+            val visual = fromHashes(hashes, null, durationMs) ?: return null
+            val sound = audio() ?: return visual
+            return AdFingerprint(durationMs, visual.first, visual.middle, visual.last, sound)
         }
 
         fun audioFromSegment(data: ByteArray): Long? = AdFingerprintAudio.decode(data)

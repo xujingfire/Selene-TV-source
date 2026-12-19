@@ -7,9 +7,12 @@ import okhttp3.Callback
 import okhttp3.Response
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.resume
+
+internal fun adElapsedMs(started: Long): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 
 internal sealed interface AdHttpResult {
     class Body(val bytes: ByteArray, val url: String) : AdHttpResult
@@ -22,8 +25,16 @@ private fun IOException.asAdFailure() = AdHttpResult.Failure(
     timedOut = this is InterruptedIOException,
 )
 
+/** 取消发生在另一个线程时，也能区分等待响应头和读取分片。 */
+internal class AdHttpStats {
+    val started = System.nanoTime()
+    @Volatile var headersMs = -1L
+    @Volatile var declaredBytes = -1L
+    @Volatile var received = 0
+}
+
 /** 在 OkHttp 的回调内读完有限长度的响应体。切集或到达预算时连同正在读的连接一起取消。 */
-internal suspend fun Call.readAdBody(maxBytes: Int): AdHttpResult =
+internal suspend fun Call.readAdBody(maxBytes: Int, stats: AdHttpStats? = null): AdHttpResult =
     suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { cancel() }
         enqueue(object : Callback {
@@ -33,15 +44,33 @@ internal suspend fun Call.readAdBody(maxBytes: Int): AdHttpResult =
                 val result = try {
                     response.use {
                         if (!cont.isActive) return
+                        if (stats != null) stats.headersMs = adElapsedMs(stats.started)
                         if (!it.isSuccessful || it.code == 206) {
                             return@use AdHttpResult.Failure("http_${it.code}", it.code == 408 || it.code in 500..599)
                         }
                         val body = it.body ?: return@use AdHttpResult.Failure("empty_body")
                         val source = body.source()
-                        if (body.contentLength() > maxBytes || source.request(maxBytes + 1L)) {
-                            return@use AdHttpResult.Failure("too_large")
+                        val length = body.contentLength()
+                        stats?.declaredBytes = length
+                        if (length > maxBytes) return@use AdHttpResult.Failure("too_large")
+                        val bytes = if (length >= 0) {
+                            // 已知长度时直接读入最终数组，低内存设备不再同时保留整片的 Okio 缓冲。
+                            val data = ByteArray(length.toInt())
+                            var offset = 0
+                            while (offset < data.size) {
+                                if (!cont.isActive) return
+                                val n = source.read(data, offset, data.size - offset)
+                                if (n < 0) return@use AdHttpResult.Failure("truncated", retryable = true)
+                                offset += n
+                                stats?.received = offset
+                            }
+                            if (!source.exhausted()) return@use AdHttpResult.Failure("length_mismatch")
+                            data
+                        } else {
+                            if (source.request(maxBytes + 1L)) return@use AdHttpResult.Failure("too_large")
+                            source.readByteArray().also { stats?.received = it.size }
                         }
-                        AdHttpResult.Body(source.readByteArray(), it.request.url.toString())
+                        AdHttpResult.Body(bytes, it.request.url.toString())
                     }
                 } catch (e: IOException) {
                     e.asAdFailure()

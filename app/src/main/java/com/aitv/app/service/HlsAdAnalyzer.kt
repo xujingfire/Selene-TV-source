@@ -50,8 +50,9 @@ object HlsAdAnalyzer {
     private val explicitPath = Regex(
         """(?:^|/)(?:ads?|advertisements?|guanggao)(?:/|(?:[-_]?\d+)?\.(?:ts|m4s|mp4)$)""",
     )
+    // 数字编号后也必须是分隔符，避免随机文件名（如 gG74tqvh.ts）触发整套下载、解码和复核。
     private val possiblePath = Regex(
-        """(?:^|[/._-])(?:ads?|adv|advert|gg|casino|macau|guanggao)(?=$|[/._-]|\d)""",
+        """(?:^|[/._-])(?:ads?|adv|advert|gg|casino|macau|guanggao)\d*(?=$|[/._-])""",
     )
 
     private enum class Evidence(val confidence: AdConfidence, val reason: String) {
@@ -91,8 +92,7 @@ object HlsAdAnalyzer {
         val tail = groups.last()
         if (tail.size < 2 || durations.last() !in 3.0..60.0) return
         val first = tail.first()
-        if (first.dirPrefix.isBlank() || first.dirPrefix == mainDir ||
-            first.host.isBlank() || first.host == mainHost ||
+        if (first.dirPrefix.isBlank() || first.dirPrefix == mainDir || first.host.isBlank() ||
             tail.any { it.dirPrefix != first.dirPrefix || it.host != first.host } ||
             tail.all { it.url == first.url }
         ) return
@@ -101,7 +101,7 @@ object HlsAdAnalyzer {
             groups[i].all { it.host == mainHost && it.dirPrefix == mainDir }
         fun matchesTail(i: Int): Boolean {
             val group = groups[i]
-            if (group.size != tail.size || !mainSection(i - 1)) return false
+            if (group.size != tail.size || (i > 0 && !mainSection(i - 1))) return false
             if (i != groups.lastIndex && !mainSection(i + 1)) return false
             if (!group.first().keyBefore.equals("#EXT-X-KEY:METHOD=NONE", ignoreCase = true)) return false
             // 按原顺序比较完整地址（含大小写和查询串）和每片时长。
@@ -110,9 +110,29 @@ object HlsAdAnalyzer {
                     group[j].url == tail[j].url && group[j].durationSec == tail[j].durationSec
             }
         }
-        if (!matchesTail(groups.lastIndex)) return
-        val copies = (1 until groups.lastIndex).filter(::matchesTail) + groups.lastIndex
-        if (copies.size < 3 || copies.size * durations.last() > durations.sum() * 0.05) return
+        val copies = groups.indices.filter(::matchesTail)
+        // 片头可能也是同一短片，但不能代替至少两次正片中间的完整插播。
+        if (copies.lastOrNull() != groups.lastIndex || copies.count { it > 0 } < 3 ||
+            copies.size * durations.last() > durations.sum() * 0.05
+        ) return
+        // 有些清单会将同一批插播改写为站内相对路径。缺少跨域证据时，仅接受完整交替的
+        // 「同一加密正片 → 另一目录的明文短片」至少五次，含片尾。不能单凭超限或换目录跳过。
+        if (first.host == mainHost) {
+            val start = copies.first()
+            if (copies.size < 5 || start !in 0..1) return
+            val movie = groups[1 - start].first()
+            val key = movie.keyBefore ?: return
+            val tag = HlsDecryptor.parseKeyTag(key, movie.url) ?: return
+            if (tag.method != HlsDecryptor.Method.AES_128 || tag.keyUri.isNullOrBlank() ||
+                !tag.ivHex.orEmpty().matches(Regex("0[xX][0-9a-fA-F]{32}"))
+            ) return
+            for ((i, copy) in copies.withIndex()) {
+                if (copy != 2 * i + start) return
+                if (copy == 0) continue
+                val main = groups[copy - 1]
+                if (main.first().keyBefore != key || main.count { it.keyBefore != null } != 1) return
+            }
+        }
         for (i in copies) {
             for (seg in groups[i]) evidence[seg.index] = Evidence.REPEATED_INSERT
         }

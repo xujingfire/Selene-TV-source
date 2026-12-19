@@ -154,9 +154,10 @@ object AdSkipService {
     ): PreparedPlayUrl {
         val url = media.url
         val text = media.content
+        val analysisStarted = System.nanoTime()
         val report = HlsAdAnalyzer.analyze(text, url)
         val ranges = report.suspectedAdRanges
-        trace("stage=analyze segments=${report.totalSegments} candidates=${ranges.size} " +
+        trace("stage=analyze tookMs=${adElapsedMs(analysisStarted)} segments=${report.totalSegments} candidates=${ranges.size} " +
             "repeated=${ranges.count { it.repeatedInsert }}")
         currentCoroutineContext().ensureActive()
         val hasAi = AppDataService.hasAiVisionConfigSync()
@@ -168,13 +169,15 @@ object AdSkipService {
             return original
         }
 
-        val segments = HlsAdAnalyzer.parseTimelineSegments(text, url)
+        val segments = adStep("timeline", trace) { HlsAdAnalyzer.parseTimelineSegments(text, url) }
         if (segments.isEmpty() || segments.any { it.endMs <= it.startMs }) {
             return original.copy(failure = AdSkipFailure.INVALID_PLAYLIST)
         }
         val probes = if (probe) HlsAdAnalyzer.hiddenProbeIndices(segments, AdReview.MAX_PROBES, ranges) else emptyList()
-        val keys = ConcurrentHashMap<String, ByteArray>()
+        val lowRam = AppDataService.isLowRamDeviceSync()
+        val clips = FrameWatermarkDetector.newAdSegmentLoader(lowRam)
         val learned = ConcurrentHashMap<Int, AdFingerprint>()
+        val samples = AtomicInteger()
         val hits = AtomicInteger()
         val requests = AtomicInteger()
         val budget = when {
@@ -191,14 +194,19 @@ object AdSkipService {
             val segment = segments[index]
             val duration = segment.endMs - segment.startMs
             if (!hasAi && !AdFingerprintStore.hasDuration(duration)) return@decide null
-            val sample = FrameWatermarkDetector.sampleAdSegment(segment, keys) { frames, bytes ->
+            samples.incrementAndGet()
+            fun log(event: String) = trace("$event index=$index")
+            val sample = FrameWatermarkDetector.sampleAdSegment(segment, clips, lowRam, ::log) { frames, bytes ->
                 val signature = if (useLibrary) {
-                    val audio = AdFingerprint.audioFromSegment(bytes)
-                    AdFingerprint.create(frames, audio, duration)
+                    adStep("fingerprint", ::log) {
+                        AdFingerprint.create(frames, duration) {
+                            adStep("audio", ::log) { AdFingerprint.audioFromSegment(bytes) }
+                        }
+                    }
                 } else null
                 when {
                     signature != null && AdFingerprintStore.match(signature) -> Sample.LocalMatch
-                    hasAi -> Sample.Vision(AiVisionService.encodeAdSegment(frames), signature)
+                    hasAi -> Sample.Vision(adStep("jpeg", ::log) { AiVisionService.encodeAdSegment(frames) }, signature)
                     else -> null
                 }
             } ?: return@decide null
@@ -206,12 +214,13 @@ object AdSkipService {
             if (generation.get() != revision) return@decide null
             when (sample) {
                 Sample.LocalMatch -> {
+                    log("stage=match result=hit")
                     hits.incrementAndGet()
                     true
                 }
                 is Sample.Vision -> {
                     requests.incrementAndGet()
-                    val ad = AiVisionService.isAdSegment(sample.jpeg)
+                    val ad = adStep("ai", ::log) { AiVisionService.isAdSegment(sample.jpeg) }
                     currentCoroutineContext().ensureActive()
                     if (ad == true && sample.signature != null) learned[index] = sample.signature
                     ad
@@ -219,7 +228,8 @@ object AdSkipService {
             }
         }
         val reviewMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reviewStarted)
-        trace("stage=review tookMs=$reviewMs budgetMs=$budget probes=${probes.size} localHits=${hits.get()} " +
+        trace("stage=review tookMs=$reviewMs budgetMs=$budget probes=${probes.size} lowRam=$lowRam " +
+            "samples=${samples.get()} localHits=${hits.get()} " +
             "aiAttempts=${requests.get()} reviewTimeout=${result.timedOut} timeoutStage=${result.timeout ?: "none"} " +
             "removed=${result.removed.size}")
         if (result.removed.isEmpty()) {
@@ -229,9 +239,10 @@ object AdSkipService {
             )
         }
         currentCoroutineContext().ensureActive()
+        val rewriteStarted = System.nanoTime()
         val stripped = HlsAdAnalyzer.stripSegments(text, url, result.removed)
         if (stripped.removedSegmentCount != result.removed.size) return original.copy(failure = AdSkipFailure.REWRITE)
-        trace("stage=rewrite ranges=${stripped.removedRangeCount}")
+        trace("stage=rewrite tookMs=${adElapsedMs(rewriteStarted)} ranges=${stripped.removedRangeCount}")
         currentCoroutineContext().ensureActive()
         val localUrl = LocalM3u8Server.register(stripped.playlist)
             ?: return original.copy(failure = AdSkipFailure.LOCAL_SERVER)

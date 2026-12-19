@@ -97,6 +97,86 @@ class RepeatedInsertTest {
     }
 
     @Test
+    fun same_host_repeats_between_encrypted_sections_preserve_every_movie_segment() = runBlocking {
+        val text = sameHostPlaylist()
+        val ranges = HlsAdAnalyzer.analyze(text, base).suspectedAdRanges
+        assertEquals(5, ranges.size)
+        assertTrue(ranges.all { it.repeatedInsert && it.endMs - it.startMs == 17_567L })
+        val original = HlsAdAnalyzer.parseTimelineSegments(text, base)
+        assertEquals(3883, original.size)
+        var checks = 0
+        val decision = AdReview.decide(original, ranges, timeoutMs = 1000) { checks++; null }
+        assertEquals(0, checks)
+        val filtered = HlsAdAnalyzer.stripSegments(text, base, decision.removed)
+        assertEquals(20, filtered.removedSegmentCount)
+        assertEquals(87_835L, filtered.removedDurationMs)
+        val kept = HlsAdAnalyzer.parseTimelineSegments(filtered.playlist, base)
+        val expected = original.filter { it.keyMethod == HlsDecryptor.Method.AES_128 }
+        assertEquals(3863, kept.size)
+        assertEquals(expected.map { listOf(it.url, it.endMs - it.startMs, it.keyMethod, it.keyUri, it.ivHex) },
+            kept.map { listOf(it.url, it.endMs - it.startMs, it.keyMethod, it.keyUri, it.ivHex) })
+    }
+
+    private val movieKey = """#EXT-X-KEY:METHOD=AES-128,URI="/movie/key",IV=0x00000000000000000000000000000001"""
+
+    private fun sameHostPlaylist(copies: Int = 5) = buildString {
+        appendLine("#EXTM3U")
+        appendLine("#EXT-X-TARGETDURATION:5")
+        listOf(485, 857, 1135, 607, 779).take(copies).forEachIndexed { i, count ->
+            if (i > 0) appendLine("#EXT-X-DISCONTINUITY")
+            appendLine(movieKey)
+            repeat(count) { j ->
+                appendLine("#EXTINF:2,")
+                appendLine(if (i == 4 && j == 10) "/movie/gG74tqvh.ts" else "/movie/$i-$j.ts")
+            }
+            appendLine("#EXT-X-DISCONTINUITY")
+            appendLine("#EXT-X-KEY:METHOD=NONE")
+            listOf("5", "5", "5", "2.567").forEachIndexed { j, seconds ->
+                appendLine("#EXTINF:$seconds,")
+                appendLine("/insert/$j.ts")
+            }
+        }
+        appendLine("#EXT-X-ENDLIST")
+    }
+
+    @Test
+    fun an_identical_preroll_can_join_the_four_other_copies_but_not_replace_a_midroll() {
+        val separator = "#EXT-X-DISCONTINUITY\n"
+        val text = sameHostPlaylist().split(separator)
+        val header = text[0].substringBefore(movieKey)
+        val preroll = header + text.drop(1).joinToString(separator)
+        val ranges = HlsAdAnalyzer.analyze(preroll, base).suspectedAdRanges
+        assertEquals(0, ranges.first().startSegmentIndex)
+        assertEquals(5, ranges.count { it.repeatedInsert })
+        val different = preroll.replaceFirst("/insert/0.ts", "/insert/other.ts")
+        assertFalse(HlsAdAnalyzer.analyze(different, base).suspectedAdRanges.any { it.repeatedInsert })
+        val few = header + text.takeLast(5).joinToString(separator).replace("/insert/", "https://other.example/insert/")
+        assertFalse(HlsAdAnalyzer.analyze(few, base).suspectedAdRanges.any { it.repeatedInsert })
+    }
+
+    @Test
+    fun same_host_needs_every_copy_and_an_unbroken_encryption_pattern() {
+        val text = sameHostPlaylist()
+        val cases = listOf(
+            sameHostPlaylist(4),
+            text.replace(movieKey, ""),
+            text.replace(movieKey, movieKey.substringBefore(",IV=")),
+            text.replace(movieKey, movieKey.substringBefore(",IV=") + ",IV=invalid"),
+            text.replaceFirst("/movie/key", "/movie/rotated"),
+            text.replaceFirst("/movie/0-1.ts", "$movieKey\n/movie/0-1.ts"),
+            text.replaceFirst("METHOD=NONE", "METHOD=AES-128"),
+            text.replaceFirst("/insert/2.ts", "/insert/2.ts?v=2"),
+            text.replaceFirst("#EXTINF:5,", "#EXTINF:4,"),
+            text.replace("/insert/", "/movie/"),
+            text.replace("#EXT-X-ENDLIST", "#EXT-X-DISCONTINUITY\n#EXTINF:4,\n/movie/end.ts\n#EXT-X-ENDLIST"),
+        )
+        for ((index, playlist) in cases.withIndex()) {
+            val ranges = HlsAdAnalyzer.analyze(playlist, base).suspectedAdRanges
+            assertFalse("case $index", ranges.any { it.repeatedInsert || it.confidence == AdConfidence.HIGH })
+        }
+    }
+
+    @Test
     fun repeated_transitions_without_strong_evidence_still_require_review() {
         val sample = playlist(sections.take(3))
         val cases = listOf(

@@ -7,7 +7,6 @@ import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -46,7 +45,7 @@ object FrameWatermarkDetector {
     private const val SAMPLE_WIDTH = 320
     private const val SAMPLE_HEIGHT = 180
     private const val SEGMENT_FRAME_BYTE_BUDGET = 1024 * 1024
-    private const val UA =
+    internal const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
 
     private val segmentClient by lazy {
@@ -284,37 +283,48 @@ object FrameWatermarkDetector {
     // 低内存电视只允许一组本地解码器工作，前台和下一集预分析共用这把锁。
     private val lowRamDecoder = Mutex()
 
-    internal suspend fun <T> withDecoder(lowRam: Boolean, block: suspend () -> T): T =
-        if (lowRam) lowRamDecoder.withLock { block() } else block()
+    internal suspend fun <T> withDecoder(
+        lowRam: Boolean,
+        trace: (String) -> Unit = {},
+        block: suspend () -> T,
+    ): T {
+        if (!lowRam) return block()
+        adStep("decoder_wait", trace) { lowRamDecoder.lock() }
+        try {
+            return block()
+        } finally {
+            lowRamDecoder.unlock()
+        }
+    }
+
+    internal fun newAdSegmentLoader(lowRam: Boolean) =
+        AdSegmentLoader(segmentClient, (if (lowRam) 2 else 4) * SEGMENT_FRAME_BYTE_BUDGET)
 
     /** 下载完整分片后才占用解码器。回调只生成指纹和待发送的图片，返回前回收三帧。 */
     internal suspend fun <T> sampleAdSegment(
         segment: HlsTimelineSegment,
-        keys: MutableMap<String, ByteArray>,
+        loader: AdSegmentLoader,
+        lowRam: Boolean,
+        trace: (String) -> Unit,
         process: (List<Bitmap>, ByteArray) -> T?,
     ): T? {
         val durationMs = segment.endMs - segment.startMs
-        if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED || durationMs !in 500L..30_000L) return null
-        suspend fun fetch(url: String, maxBytes: Int): ByteArray? {
-            val req = Request.Builder().url(url).header("User-Agent", UA).build()
-            return segmentClient.newCall(req).readAdResponse(maxBytes) { bytes, _ -> bytes }
+        if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED || durationMs !in 500L..30_000L) {
+            trace("stage=skip reason=unsupported_segment")
+            return null
         }
-        val lowRam = AppDataService.isLowRamDeviceSync()
-        val limit = if (lowRam) 2 else 4
-        val raw = fetch(segment.url, limit * SEGMENT_FRAME_BYTE_BUDGET) ?: return null
-        val key = if (segment.keyMethod == HlsDecryptor.Method.AES_128) {
-            val uri = segment.keyUri ?: return null
-            keys[uri] ?: fetch(uri, 16)?.takeIf { it.size == 16 }?.also { keys[uri] = it }
-                ?: return null
-        } else null
-        return withDecoder(lowRam) {
+        val data = loader.load(segment, trace) ?: return null
+        return withDecoder(lowRam, trace) {
             currentCoroutineContext().ensureActive()
-            val plain = if (key == null) raw else {
-                HlsDecryptor.decryptCbc(raw, key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
+            val plain = if (data.key == null) data.bytes else adStep("decrypt", trace) {
+                HlsDecryptor.decryptCbc(data.bytes, data.key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
             }
             val bytes = trimToMpegTsSync(plain)
-            if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) return@withDecoder null
-            val frames = AdFrameDecoder.decode(bytes, durationMs) ?: return@withDecoder null
+            if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) {
+                trace("stage=skip reason=invalid_ts")
+                return@withDecoder null
+            }
+            val frames = AdFrameDecoder.decode(bytes, durationMs, trace) ?: return@withDecoder null
             try {
                 currentCoroutineContext().ensureActive()
                 process(frames, bytes)

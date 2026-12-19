@@ -8,6 +8,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.nio.ByteBuffer
@@ -34,25 +35,47 @@ internal object AdFrameDecoder {
     private const val HEIGHT = 180
     private const val MAX_DECODE_NS = 1_500_000_000L
 
-    suspend fun decode(bytes: ByteArray, durationMs: Long): List<Bitmap>? {
+    suspend fun decode(
+        bytes: ByteArray,
+        durationMs: Long,
+        trace: (String) -> Unit = {},
+    ): List<Bitmap>? {
+        var stage = "extractor"
+        var started = System.nanoTime()
+        fun report(result: String) = trace("stage=$stage tookMs=${adElapsedMs(started)} result=$result")
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(SegmentDataSource(bytes))
             val track = (0 until extractor.trackCount).firstOrNull {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
-            } ?: return null
+            } ?: run {
+                report("no_video")
+                return null
+            }
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
+            val width = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+            val height = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+            currentCoroutineContext().ensureActive()
+            report("ok width=$width height=$height")
+            stage = "codec"
+            started = System.nanoTime()
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             val codec = MediaCodec.createDecoderByType(mime)
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
-                return readFrames(extractor, codec, durationMs)
+                currentCoroutineContext().ensureActive()
+                report("ok")
+                stage = "frames"
+                return readFrames(extractor, codec, durationMs, trace)
             } finally {
                 runCatching { codec.release() }
             }
+        } catch (e: Exception) {
+            if (stage != "frames") report(if (e is CancellationException) "cancelled" else "error")
+            throw e
         } finally {
             runCatching { extractor.release() }
         }
@@ -62,79 +85,119 @@ internal object AdFrameDecoder {
         extractor: MediaExtractor,
         codec: MediaCodec,
         durationMs: Long,
+        trace: (String) -> Unit,
     ): List<Bitmap>? {
         val start = System.nanoTime()
+        val context = currentCoroutineContext()
         val info = MediaCodec.BufferInfo()
         val timesUs = longArrayOf(durationMs * 100, durationMs * 500, durationMs * 900)
         val frames = ArrayList<Bitmap>(timesUs.size)
         var firstPts: Long? = null
+        var firstMs = -1L
+        var decoded = 0
         var ended = false
-        var success = false
+        var result = "error"
+        fun reject(reason: String): Nothing? {
+            result = reason
+            return null
+        }
         try {
             while (System.nanoTime() - start < MAX_DECODE_NS) {
-                currentCoroutineContext().ensureActive()
-                if (!ended) {
-                    val input = codec.dequeueInputBuffer(2_000)
-                    if (input >= 0) {
-                        val size = extractor.readSampleData(codec.getInputBuffer(input) ?: return null, 0)
-                        if (size < 0) {
-                            codec.queueInputBuffer(input, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            ended = true
-                        } else {
-                            codec.queueInputBuffer(input, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
+                context.ensureActive()
+                // 有输入就继续喂帧并顺手取出可用输出。输入队列满或已结束才等待输出。
+                val input = if (ended) -1 else codec.dequeueInputBuffer(0)
+                if (input >= 0) {
+                    val buffer = codec.getInputBuffer(input) ?: return reject("no_input_buffer")
+                    val size = extractor.readSampleData(buffer, 0)
+                    if (size < 0) {
+                        codec.queueInputBuffer(input, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        ended = true
+                    } else {
+                        codec.queueInputBuffer(input, 0, size, extractor.sampleTime, 0)
+                        extractor.advance()
                     }
                 }
-                val output = codec.dequeueOutputBuffer(info, 2_000)
+                val output = codec.dequeueOutputBuffer(info, if (input >= 0) 0L else 2_000L)
                 if (output < 0) continue
                 try {
                     if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                        decoded++
                         val pts = info.presentationTimeUs
-                        val origin = firstPts ?: pts.also { firstPts = it }
+                        val origin = firstPts ?: pts.also {
+                            firstPts = it
+                            firstMs = adElapsedMs(start)
+                        }
                         val offset = pts - origin - timesUs[frames.size]
                         if (offset >= 0) {
-                            if (offset > minOf(300_000L, durationMs * 200L)) return null
-                            val image = codec.getOutputImage(output) ?: return null
-                            frames += image.use { toBitmap(it) } ?: return null
-                            if (frames.size == timesUs.size) {
-                                success = true
-                                return frames
-                            }
+                            if (offset > minOf(300_000L, durationMs * 200L)) return reject("pts_gap")
+                            val image = codec.getOutputImage(output) ?: return reject("no_image")
+                            frames += image.use { toBitmap(it) } ?: return reject("image_format")
                         }
                     }
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 } finally {
                     codec.releaseOutputBuffer(output, false)
                 }
+                if (frames.size == timesUs.size) {
+                    context.ensureActive()
+                    result = "ok"
+                    return frames
+                }
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return reject("early_end")
             }
-            return null
+            return reject("deadline")
+        } catch (e: CancellationException) {
+            result = "cancelled"
+            throw e
         } finally {
-            if (!success) frames.forEach { it.recycle() }
+            if (result != "ok") frames.forEach { it.recycle() }
+            trace("stage=frames tookMs=${adElapsedMs(start)} result=$result firstMs=$firstMs " +
+                "decoded=$decoded sampled=${frames.size}")
         }
     }
 
-    private class Plane(plane: Image.Plane) {
-        private val buffer: ByteBuffer = plane.buffer
-        private val offset = buffer.position()
-        private val row = plane.rowStride
+    // 每个目标行只批量读一次直接缓冲区，避免逐像素跨过 JNI 边界。末行可能没有填充字节。
+    private class Plane(plane: Image.Plane, xs: IntArray, scale: Int) {
+        private val buffer: ByteBuffer = plane.buffer.duplicate()
+        private val stride = plane.rowStride
         private val step = plane.pixelStride
-        fun at(x: Int, y: Int) = buffer.get(offset + row * y + step * x).toInt() and 255
+        private val left = xs.first() / scale
+        private val offset = buffer.position() + left * step
+        private val columns = IntArray(WIDTH) { (xs[it] / scale - left) * step }
+
+        init {
+            require(columns.last() in 0 until minOf(stride, 64 * 1024))
+        }
+
+        private val row = ByteArray(columns.last() + 1)
+
+        fun readRow(y: Int) {
+            buffer.position(offset + y * stride)
+            buffer.get(row)
+        }
+
+        fun at(i: Int) = row[columns[i]].toInt() and 255
     }
 
     /** 直接按目标分辨率读 YUV，不分配原尺寸 RGB 位图。 */
     private fun toBitmap(image: Image): Bitmap? {
-        if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) return null
-        val (y, u, v) = image.planes.map { Plane(it) }
+        if (image.format != ImageFormat.YUV_420_888) return null
+        val planes = image.planes
         val crop = image.cropRect
+        if (planes.size < 3 || crop.isEmpty) return null
+        val xs = IntArray(WIDTH) { crop.left + it * crop.width() / WIDTH }
+        val y = Plane(planes[0], xs, 1)
+        val u = Plane(planes[1], xs, 2)
+        val v = Plane(planes[2], xs, 2)
         val pixels = IntArray(WIDTH * HEIGHT)
         for (j in 0 until HEIGHT) {
             val py = crop.top + j * crop.height() / HEIGHT
+            y.readRow(py)
+            u.readRow(py / 2)
+            v.readRow(py / 2)
             for (i in 0 until WIDTH) {
-                val px = crop.left + i * crop.width() / WIDTH
-                val luma = 298 * (y.at(px, py) - 16) + 128
-                val cb = u.at(px / 2, py / 2) - 128
-                val cr = v.at(px / 2, py / 2) - 128
+                val luma = 298 * (y.at(i) - 16) + 128
+                val cb = u.at(i) - 128
+                val cr = v.at(i) - 128
                 val r = ((luma + 409 * cr) shr 8).coerceIn(0, 255)
                 val g = ((luma - 100 * cb - 208 * cr) shr 8).coerceIn(0, 255)
                 val b = ((luma + 516 * cb) shr 8).coerceIn(0, 255)

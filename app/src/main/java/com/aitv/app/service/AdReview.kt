@@ -23,6 +23,31 @@ internal object AdReview {
         val timedOut get() = timeout != null
     }
 
+    /** 仅在本次复核内按整段匹配。每个位置仍需自己的判定，不能把一帧命中扩散到邻片。 */
+    private fun copySources(
+        segments: List<HlsTimelineSegment>,
+        ranges: List<AdTimeRange>,
+    ): Map<Int, Int> {
+        val first = mutableMapOf<List<Pair<String, Long>>, Int>()
+        val sources = mutableMapOf<Int, Int>()
+        for (range in ranges) {
+            val start = range.startSegmentIndex
+            val end = range.endSegmentIndex
+            if (range.confidence != AdConfidence.MEDIUM || range.repeatedInsert || end - start + 1 !in 2..MAX_CHECKS) continue
+            val group = segments.subList(start, end + 1)
+            // 加密分片可能因序号、IV 或密钥轮换而不同。明文地址保留大小写和全部查询参数。
+            if (group.any { it.keyMethod != HlsDecryptor.Method.NONE || it.url.isBlank() || it.endMs <= it.startMs }) continue
+            val identity = group.map { it.url to (it.endMs - it.startMs) }
+            val source = first[identity]
+            if (source != null) {
+                for (i in start..end) sources[i] = source + (i - start)
+            } else if (first.size < MAX_CHECKS) {
+                first[identity] = start
+            }
+        }
+        return sources
+    }
+
     suspend fun decide(
         segments: List<HlsTimelineSegment>,
         ranges: List<AdTimeRange>,
@@ -33,19 +58,24 @@ internal object AdReview {
         check: suspend (Int) -> Boolean? = { null },
     ): Result {
         val candidates = mutableMapOf<Int, AdTimeRange>()
+        var canReuse = timeoutMs > 0 && ranges.size > 1
         for (range in ranges) {
             if (range.startSegmentIndex !in segments.indices ||
-                range.endSegmentIndex !in range.startSegmentIndex..segments.lastIndex) continue
+                range.endSegmentIndex !in range.startSegmentIndex..segments.lastIndex) {
+                canReuse = false
+                continue
+            }
             for (index in range.startSegmentIndex..range.endSegmentIndex) {
-                candidates[index] = range
+                if (candidates.put(index, range) != null) canReuse = false
             }
         }
+        val sources = if (canReuse) copySources(segments, ranges) else emptyMap()
         val verified = ConcurrentHashMap<Int, Boolean>()
         val anchors = probes.asSequence().filter { it in segments.indices && it !in candidates }
             .distinct().take(MAX_PROBES).toList()
         // 完整重复插播已由本地规则确认。保留它们在候选表中，避免隐藏抽查再次命中。
         val targets = candidates.entries
-            .filter { !it.value.repeatedInsert && it.value.confidence != AdConfidence.LOW }
+            .filter { it.key !in sources && !it.value.repeatedInsert && it.value.confidence != AdConfidence.LOW }
             .sortedBy { it.value.confidence != AdConfidence.MEDIUM }.take(MAX_CHECKS).map { it.key }
         val gate = Semaphore(concurrency)
         val attempted = mutableSetOf<Int>()
@@ -97,7 +127,7 @@ internal object AdReview {
         for ((i, range) in candidates) {
             when (range.confidence) {
                 AdConfidence.HIGH -> if (verified[i] != false) removed += i
-                AdConfidence.MEDIUM -> if (verified[i] == true) removed += i
+                AdConfidence.MEDIUM -> if (verified[sources[i] ?: i] == true) removed += i
                 AdConfidence.LOW -> Unit
             }
         }
