@@ -47,10 +47,10 @@ internal class EpisodePlayback private constructor(
         )
     }
 
-    /** 首帧前报错时，播放器的位置可能仍为零，此时沿用指定的续播点。 */
-    fun restoreOriginal(positionMs: Long, hasStarted: Boolean): EpisodePlayback? {
+    /** 纠错回看使用原片时刻，避免接缝映射跳过该段。首帧前报错沿用指定的续播点。 */
+    fun restoreOriginal(positionMs: Long, hasStarted: Boolean, replayStartMs: Long? = null): EpisodePlayback? {
         if (!canRestore) return null
-        val resumeMs = if (hasStarted) prepared.timeline.toOriginalMs(positionMs) else originalStartMs
+        val resumeMs = replayStartMs ?: if (hasStarted) prepared.timeline.toOriginalMs(positionMs) else originalStartMs
         return EpisodePlayback(key, originalUrl, PreparedPlayUrl(originalUrl), resumeMs, resumeMs)
     }
 

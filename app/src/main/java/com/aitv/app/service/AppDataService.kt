@@ -52,6 +52,7 @@ object AppDataService {
     private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
     private const val KEY_AD_PREFETCH = "ad_prefetch"
     private const val KEY_AD_FINGERPRINT = "ad_fingerprint"
+    private const val KEY_AD_RULE_LEARNING = "ad_rule_learning"
     private const val KEY_HIDDEN_AD_PROBE = "hidden_ad_probe"
     private const val KEY_GITHUB_PROXY_URL = "github_proxy_url"
 
@@ -821,6 +822,7 @@ object AppDataService {
 
     fun isAdPrefetchEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_PREFETCH, true)
     fun isAdFingerprintEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_FINGERPRINT, true)
+    fun isAdRuleLearningEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_RULE_LEARNING, true)
     fun isHiddenAdProbeEnabledSync() = ::prefs.isInitialized && prefs.getBoolean(KEY_HIDDEN_AD_PROBE, false)
 
     fun saveAdPrefetchEnabled(enabled: Boolean) {
@@ -829,6 +831,11 @@ object AppDataService {
 
     fun saveAdFingerprintEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AD_FINGERPRINT, enabled).apply()
+        AdSkipService.invalidate()
+    }
+
+    fun saveAdRuleLearningEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AD_RULE_LEARNING, enabled).apply()
         AdSkipService.invalidate()
     }
 

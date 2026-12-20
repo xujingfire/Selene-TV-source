@@ -85,6 +85,13 @@ internal class AdBreakLibrary(
     }
 
     @Synchronized
+    fun nextExpiryMs(): Long {
+        val time = now()
+        return entries.values.asSequence().flatten().filter { it.active(time) }
+            .minOfOrNull { it.since + TTL_MS } ?: Long.MAX_VALUE
+    }
+
+    @Synchronized
     fun evidence(observation: Observation): Evidence {
         if (!observation.valid()) return Evidence(0, 0)
         val time = now()

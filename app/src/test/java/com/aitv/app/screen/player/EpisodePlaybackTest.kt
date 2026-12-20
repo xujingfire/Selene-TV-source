@@ -70,6 +70,16 @@ class EpisodePlaybackTest {
         assertNull(restored.restoreOriginal(0, hasStarted = false))
     }
 
+    @Test fun explicit_correction_replays_the_removed_section_from_its_original_start() = runBlocking {
+        val loaded = EpisodePlayback.prepare(key, original, 31_000L, false) { filtered }
+        for (started in listOf(true, false)) {
+            val restored = loaded.restoreOriginal(10_000L, started, replayStartMs = 10_000L)!!
+            assertEquals(10_000L, restored.startMs)
+            assertEquals(original, restored.prepared.playUrl)
+            assertFalse(restored.canRestore)
+        }
+    }
+
     @Test fun ignores_progress_from_old_or_unstarted_episode() = runBlocking {
         val loaded = EpisodePlayback.prepare(key, original, 0, false) { filtered }
         assertNull(loaded.originalProgress(key.copy(index = 4), true, 9_000, 90_000, 0))

@@ -6,7 +6,7 @@ import java.security.MessageDigest
 
 /** 一次点播的跨片比对。只在内存中查看原始地址，写盘和预分析缓存只传递摘要。 */
 internal class CrossFilmAds(private val title: String, private val library: AdBreakLibrary) {
-    data class Break(val start: Int, val end: Int, val fingerprint: String, val media: String)
+    data class Break(val start: Int, val end: Int, val fingerprint: String, val media: String, val durations: List<Double>)
 
     private data class Match(
         val observation: Observation,
@@ -18,14 +18,20 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
     val candidates = mutableListOf<Break>()
     private val matches = mutableListOf<Match>()
     private var version = library.version
+    private var expiresAt = Long.MAX_VALUE
     val hits get() = matches.count { it.reused }
     var pending: Update? = null
         private set
 
     /** 完整区间和切片级加密状态都必须吻合。单个地址相同或只命中其中几片不扩展到整段。 */
-    fun applyTo(ranges: List<AdTimeRange>, segments: List<HlsTimelineSegment>): List<AdTimeRange> {
+    fun applyTo(
+        ranges: List<AdTimeRange>,
+        segments: List<HlsTimelineSegment>,
+        learning: AdRuleLearning? = null,
+    ): List<AdTimeRange> {
         if (candidates.isEmpty()) return ranges
         version = library.version
+        expiresAt = library.nextExpiryMs()
         val byStart = candidates.associateBy { it.start }
         return ranges.map { range ->
             val clip = byStart[range.startSegmentIndex] ?: return@map range
@@ -49,31 +55,37 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
             val reuse = range.confidence == AdConfidence.MEDIUM &&
                 (evidence.confirmedWorks > 0 || (keyRestored && evidence.keyRestoredWorks >= 2) ||
                     evidence.otherWorks >= 4)
+            // 精确命中不产生目录规则的证据，目录规则命中也不能反向写入精确库。
+            if (!reuse && learning?.skipByRule(clip, observation, range, segments) == true) {
+                return@map range.copy(confidence = AdConfidence.HIGH, repeatedInsert = true)
+            }
             matches += Match(observation, indices, range.repeatedInsert, reuse)
             if (reuse) range.copy(confidence = AdConfidence.HIGH, repeatedInsert = true) else range
         }
     }
 
-    data class Update(val observations: List<Observation>, val rejected: Set<String>, val version: Long)
+    data class Update(
+        val observations: List<Observation>, val rejected: Set<String>, val version: Long, val expiresAt: Long,
+    )
 
     /** 必须等复核、总量限制和清单重写全部通过再提交。跨片命中本身不会生成已确认指纹。 */
-    fun reviewed(review: AdReview.Result) {
+    fun reviewed(review: AdReview.Result, learning: AdRuleLearning? = null) {
         if (matches.isEmpty()) return
         val rejected = mutableSetOf<String>()
         val observations = mutableListOf<Observation>()
         for (match in matches) {
             val clip = match.observation
             val indices = match.indices
-            if (indices.any { review.verified[it] == false }) {
+            if (learning?.vetoed(indices) == true || indices.any { review.verified[it] == false }) {
                 rejected += clip.fingerprint
                 continue
             }
-            if (review.timedOut || review.exceedsLimit) continue
+            if (review.timedOut || review.exceedsLimit || learning?.incompleteAudit(indices.first) == true) continue
             val confirmed = !match.reused && indices.all { it in review.removed } &&
                 (match.repeated || indices.all { review.verified[it] == true })
             observations += clip.copy(confirmed = confirmed)
         }
-        pending = Update(observations.distinct(), rejected, version)
+        pending = Update(observations.distinct(), rejected, version, expiresAt)
     }
 
     companion object {
@@ -96,7 +108,7 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
             }
         })
 
-        private fun digest(value: String): String {
+        fun digest(value: String): String {
             val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
             return buildString(32) {
                 for (i in 0 until 16) {

@@ -18,6 +18,7 @@ internal object AdFingerprintStore {
     }
     // 结构观察和已确认的画面指纹分别保存，旧版指纹无需迁移。观察记录不能触发抽帧。
     val breaks by lazy { AdBreakLibrary(app?.let { File(it.noBackupFilesDir, "ad-breaks-v1.json") }) }
+    val rules by lazy { AdRuleLibrary(app?.let { File(it.noBackupFilesDir, "ad-rules-v1.json") }) }
 
     fun init(context: Context) { app = context.applicationContext }
     fun hasEntries(): Boolean = count() > 0
@@ -25,19 +26,22 @@ internal object AdFingerprintStore {
     fun count(): Int = library.count()
     fun breakCount(): Int = breaks.count()
     fun match(signature: AdFingerprint): Boolean = library.match(signature)
+    fun forget(samples: List<AdFingerprint>) = library.forget(samples)
     fun remember(signature: AdFingerprint, source: String) = library.remember(signature, source)
-    fun rememberAll(samples: List<Pair<AdFingerprint, String>>, stillValid: () -> Boolean = { true }) {
-        if (samples.isNotEmpty()) library.rememberAll(samples, stillValid)
+    fun sample(signature: AdFingerprint, source: String) = library.sample(signature, source)
+    fun rememberSamples(samples: List<AdFingerprintLibrary.Entry>, stillValid: () -> Boolean) {
+        if (samples.isNotEmpty()) library.rememberSamples(samples, stillValid)
     }
     fun clear() {
         library.clear()
         breaks.clear()
+        rules.clear()
     }
 }
 
 internal class AdFingerprintLibrary(private val file: File?, private val capacity: Int = 256) {
     @Serializable
-    private data class Entry(val signature: AdFingerprint, val sourceHash: Long)
+    data class Entry(val signature: AdFingerprint, val sourceHash: Long)
 
     private val entries = runCatching {
         if (file == null || file.length() !in 1L..256 * 1024L) emptyList()
@@ -56,6 +60,13 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
     fun match(signature: AdFingerprint): Boolean =
         signature.valid() && entries.any { it.signature.matches(signature) }
 
+    @Synchronized
+    fun forget(samples: List<AdFingerprint>) {
+        if (samples.isNotEmpty() && entries.removeAll { entry -> samples.any { entry.signature.matches(it) } }) {
+            persist()
+        }
+    }
+
     private fun sourceHash(source: String): Long {
         val name = source.substringBefore('?').substringBefore('#')
         val host = runCatching { URI(name).host?.lowercase() }.getOrNull() ?: name
@@ -65,15 +76,20 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
 
     fun remember(signature: AdFingerprint, source: String) = rememberAll(listOf(signature to source))
 
+    fun sample(signature: AdFingerprint, source: String) = Entry(signature, sourceHash(source))
+
+    fun rememberAll(samples: List<Pair<AdFingerprint, String>>, stillValid: () -> Boolean = { true }) =
+        rememberSamples(samples.map { (signature, source) -> sample(signature, source) }, stillValid)
+
     @Synchronized
-    fun rememberAll(samples: List<Pair<AdFingerprint, String>>, stillValid: () -> Boolean = { true }) {
+    fun rememberSamples(samples: List<Entry>, stillValid: () -> Boolean) {
         // 守护清空操作：清空前启动的旧任务不得在清空后重新写入。
         if (!stillValid()) return
         var changed = false
-        for ((signature, source) in samples) {
+        for (entry in samples) {
             // 保留首次确认的特征，避免把相似样本不断写回造成匹配阈值漂移。
-            if (!signature.valid() || match(signature)) continue
-            entries.add(Entry(signature, sourceHash(source)))
+            if (!entry.signature.valid() || match(entry.signature)) continue
+            entries.add(entry)
             if (entries.size > capacity) entries.removeAt(0)
             changed = true
         }

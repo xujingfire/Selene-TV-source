@@ -25,6 +25,19 @@ class AdTimelineTest {
     }
 
     @Test
+    fun correcting_part_of_a_merged_cut_keeps_adjacent_cuts_and_does_not_mutate_cached_timeline() {
+        val timeline = AdTimeline.fromRemoved(segments, setOf(0, 1, 2, 4))
+        val corrected = timeline.restore(1_000L, 3_250L)
+        val expected = AdTimeline.fromRemoved(segments, setOf(0, 2, 4))
+        for (ms in 0L..11_800L) {
+            assertEquals(expected.toFilteredMs(ms), corrected.toFilteredMs(ms))
+            assertEquals(expected.toOriginalMs(ms), corrected.toOriginalMs(ms))
+        }
+        assertEquals(5_600L, timeline.toOriginalMs(0L))
+        assertEquals(11_800L, corrected.restore(0L, 10_000L).toFilteredMs(11_800L))
+    }
+
+    @Test
     fun leading_and_trailing_cuts_allow_switching_back_to_original() {
         val timeline = AdTimeline.fromRemoved(segments, setOf(0, 5))
         assertEquals(1_000L, timeline.toOriginalMs(0L))

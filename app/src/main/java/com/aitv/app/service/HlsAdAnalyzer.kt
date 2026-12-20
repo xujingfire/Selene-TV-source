@@ -406,6 +406,7 @@ object HlsAdAnalyzer {
         m3u8Content: String,
         baseUrl: String,
         breaks: MutableList<CrossFilmAds.Break>?,
+        mainDirectories: MutableSet<String>? = null,
     ): HlsAdReport {
         if (m3u8Content.isBlank()) {
             return emptyReport()
@@ -501,6 +502,18 @@ object HlsAdAnalyzer {
             }
 
             val groups = segments.groupBy { it.groupId }.values.toList()
+            if (mainDirectories != null && totalDuration >= 300.0) {
+                // 无插播的普通清单也能提供反证。只采信至少连续两分钟、同一完整目录的长段。
+                for (group in groups) {
+                    if (group.size < 12 || group.last().endMs - group.first().startMs < 120_000) continue
+                    val first = group.first()
+                    val prefix = first.url.substringBefore('?').substringBefore('#').substringBeforeLast('/') + "/"
+                    if (group.all { it.dirPrefix == first.dirPrefix && it.url.startsWith(prefix) }) {
+                        AdRuleLearning.directory(first.url)?.let(mainDirectories::add)
+                        if (mainDirectories.size >= 8) break
+                    }
+                }
+            }
             if (groups.size >= 2) {
                 val durations = groups.map { group -> group.sumOf { it.durationSec } }
                 val main = groups[durations.indices.maxBy { durations[it] }]
@@ -841,7 +854,7 @@ object HlsAdAnalyzer {
             }
             // 保留完整地址（包括大小写和查询串）、播放顺序和每片原始时长。绝不只按文件名匹配。
             val fingerprint = CrossFilmAds.breakDigest(mainHost, group.map { it.url to it.durationSec })
-            output += CrossFilmAds.Break(first.index, last.index, fingerprint, media)
+            output += CrossFilmAds.Break(first.index, last.index, fingerprint, media, group.map { it.durationSec })
         }
     }
 

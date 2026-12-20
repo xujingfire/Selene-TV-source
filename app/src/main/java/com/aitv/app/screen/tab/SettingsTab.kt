@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +51,7 @@ import com.aitv.app.screen.SubscriptionManagerDialog
 import com.aitv.app.server.RemoteControlServer
 import com.aitv.app.service.AiVisionService
 import com.aitv.app.service.AdFingerprintStore
+import com.aitv.app.service.AdRuleLibrary
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AppDataService
 import com.aitv.app.service.DoubanCacheService
@@ -209,17 +212,27 @@ fun SettingsTab(
     var autoSkipAdEnabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
     var prefetchAds by remember { mutableStateOf(AppDataService.isAdPrefetchEnabledSync()) }
     var useFingerprints by remember { mutableStateOf(AppDataService.isAdFingerprintEnabledSync()) }
+    var learnAdRules by remember { mutableStateOf(AppDataService.isAdRuleLearningEnabledSync()) }
+    val learningActive = autoSkipAdEnabled && useFingerprints && learnAdRules
     var probeHiddenAds by remember { mutableStateOf(AppDataService.isHiddenAdProbeEnabledSync()) }
     var fingerprintCount by remember { mutableIntStateOf(0) }
     var breakCount by remember { mutableIntStateOf(0) }
-    var clearFingerprints by remember { mutableStateOf(false) }
+    var adRules by remember { mutableStateOf<List<AdRuleLibrary.Row>>(emptyList()) }
+    var adLibraryRefresh by remember { mutableIntStateOf(0) }
+    var showAdRules by remember { mutableStateOf(false) }
+    var showClearAdsDialog by remember { mutableStateOf(false) }
+    var clearRulesOnly by remember { mutableStateOf(false) }
+    val adRulesFocus = remember { FocusRequester() }
+    val clearRulesFocus = remember { FocusRequester() }
     val clearFingerprintsFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        val (clips, groups) = withContext(Dispatchers.IO) {
-            AdFingerprintStore.count() to AdFingerprintStore.breakCount()
+    LaunchedEffect(adLibraryRefresh) {
+        val (clips, groups, rules) = withContext(Dispatchers.IO) {
+            val rows = AdFingerprintStore.rules.rows().sortedByDescending { it.state == AdRuleLibrary.State.ACTIVE }
+            Triple(AdFingerprintStore.count(), AdFingerprintStore.breakCount(), rows)
         }
         fingerprintCount = clips
         breakCount = groups
+        adRules = rules
     }
     var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
     var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
@@ -467,6 +480,30 @@ fun SettingsTab(
                     },
                 )
                 SettingRow(
+                    label = "广告智能学习",
+                    value = when {
+                        !learnAdRules -> "关闭"
+                        !autoSkipAdEnabled -> "开启 · 需开启自动跳过"
+                        !useFingerprints -> "开启 · 需开启本地广告指纹库"
+                        else -> "开启"
+                    },
+                    onClick = {
+                        learnAdRules = !learnAdRules
+                        AppDataService.saveAdRuleLearningEnabled(learnAdRules)
+                    },
+                )
+                SettingRow(
+                    label = "查看自动规则",
+                    value = if (learningActive) {
+                        "共 ${adRules.size} 条 · 已生效 ${adRules.count { it.state == AdRuleLibrary.State.ACTIVE }} 条"
+                    } else "共 ${adRules.size} 条 · 已暂停",
+                    onClick = {
+                        adLibraryRefresh++
+                        showAdRules = true
+                    },
+                    modifier = Modifier.focusRequester(adRulesFocus),
+                )
+                SettingRow(
                     label = "隐藏广告抽查",
                     value = if (probeHiddenAds) "开启" else "关闭",
                     onClick = {
@@ -475,8 +512,8 @@ fun SettingsTab(
                     },
                 )
                 Text(
-                    text = "开启自动跳过后生效。指纹库在本机比对不同影片中的重复片段，只保存指纹和摘要，不保存原始片名和网址。" +
-                        "配置 AI 后，复核会向所选接口发送低清截图。预分析和隐藏广告抽查可能增加流量及调用费用。",
+                    text = "开启自动跳过后生效。智能学习依赖本地指纹库，遇到正片会停用冲突规则。只在本机保存指纹和摘要，不保存原始片名和网址。" +
+                        "配置 AI 后，复核会向所选接口发送低清截图。预分析、规则抽检和隐藏广告抽查可能增加流量及调用费用。",
                     fontSize = 12.sp,
                     color = Color.LightGray,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -530,9 +567,21 @@ fun SettingsTab(
                 // —— 缓存 ——
                 SectionLabel("缓存")
                 SettingRow(
+                    label = "清空自动规则",
+                    accent = RowAccent.Orange,
+                    onClick = {
+                        clearRulesOnly = true
+                        showClearAdsDialog = true
+                    },
+                    modifier = Modifier.focusRequester(clearRulesFocus),
+                )
+                SettingRow(
                     label = "清空本地广告指纹库",
                     accent = RowAccent.Orange,
-                    onClick = { clearFingerprints = true },
+                    onClick = {
+                        clearRulesOnly = false
+                        showClearAdsDialog = true
+                    },
                     modifier = Modifier.focusRequester(clearFingerprintsFocus),
                 )
                 SettingRow(
@@ -970,19 +1019,32 @@ fun SettingsTab(
     }
 
     AnimatedSelectDialog(
-        visible = clearFingerprints,
-        onDismiss = { clearFingerprints = false },
-        onClosed = { clearFingerprintsFocus.requestFocus() },
+        visible = showAdRules,
+        onDismiss = { showAdRules = false },
+        onClosed = { adRulesFocus.requestFocus() },
     ) { onClose ->
+        AdRuleDialogContent(adRules, learningActive, onClose)
+    }
+
+    AnimatedSelectDialog(
+        visible = showClearAdsDialog,
+        onDismiss = { showClearAdsDialog = false },
+        onClosed = { (if (clearRulesOnly) clearRulesFocus else clearFingerprintsFocus).requestFocus() },
+    ) { onClose ->
+        val rulesOnly = clearRulesOnly
+        val name = if (rulesOnly) "自动规则" else "本地广告指纹库"
         ConfirmDialogContent(
-            title = "清空本地广告指纹库",
-            message = "将清空已确认的广告指纹和跨片候选记录，之后需要重新识别广告。确定清空吗？",
+            title = "清空$name",
+            message = if (rulesOnly) {
+                "将清空自动规则、正片目录摘要和纠错记录，保留广告指纹和跨片候选记录。确定清空吗？"
+            } else {
+                "将清空广告指纹、跨片候选记录、自动规则、正片目录摘要和纠错记录。确定清空吗？"
+            },
             onConfirm = {
                 coroutineScope.launch {
-                    AdSkipService.clearFingerprints()
-                    fingerprintCount = 0
-                    breakCount = 0
-                    com.aitv.app.ui.MoonToast.show("本地广告指纹库已清空")
+                    if (rulesOnly) AdSkipService.clearLearnedRules() else AdSkipService.clearFingerprints()
+                    adLibraryRefresh++
+                    com.aitv.app.ui.MoonToast.show("${name}已清空")
                 }
                 onClose()
             },
@@ -1017,6 +1079,85 @@ fun SettingsTab(
     }
 }
 
+
+@Composable
+private fun AdRuleDialogContent(
+    rules: List<AdRuleLibrary.Row>,
+    learningActive: Boolean,
+    onClose: () -> Unit,
+) {
+    val closeFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(100)
+        closeFocus.requestFocus()
+    }
+    val states = mapOf(
+        AdRuleLibrary.State.ACTIVE to if (learningActive) "已生效" else "已暂停",
+        AdRuleLibrary.State.VERIFYING to "待验证",
+        AdRuleLibrary.State.OBSERVING to "观察中",
+        AdRuleLibrary.State.DISABLED to "已停用",
+    )
+    val summary = states.entries.joinToString(" · ") { (state, label) ->
+        "$label ${rules.count { it.state == state }}"
+    }
+    Column(
+        modifier = Modifier
+            .width(560.dp)
+            .heightIn(max = 440.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF1A1A1A))
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("本地自动规则 · ${rules.size} 条", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextDefault)
+                Text(summary, fontSize = 13.sp, color = Color.LightGray)
+            }
+            DialogButton("关闭", onClose, Modifier.width(90.dp).focusRequester(closeFocus))
+        }
+        Text(
+            text = if (learningActive) {
+                "在 ${AdRuleLibrary.VERIFYING_WORKS} 部影片中出现后进入待验证。至少在 ${AdRuleLibrary.ACTIVE_WORKS} 部影片中" +
+                    "独立确认 ${AdRuleLibrary.ACTIVE_CONFIRMATIONS} 段不同的插播才会生效。识别到正片或收到误删反馈会停用相关规则。"
+            } else "学习和应用规则已暂停。请同时开启自动跳过中插广告、本地广告指纹库和广告智能学习。",
+            fontSize = 13.sp,
+            color = Color.LightGray,
+        )
+        if (rules.isEmpty()) {
+            Text("暂无自动规则", fontSize = 14.sp, color = TextDefault)
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(rules, key = { it.rule }) { row ->
+                    var focused by remember { mutableStateOf(false) }
+                    val color = if (focused) TextFocused else TextDefault
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (focused) ItemBgFocused else ItemBgDefault, RoundedCornerShape(8.dp))
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("#${row.rule.take(8)}", fontSize = 14.sp, color = color)
+                        Text(states.getValue(row.state), fontSize = 14.sp, color = color)
+                        Text("观察 ${row.works} 部", fontSize = 14.sp, color = color)
+                        Text("已确认 ${row.confirmations} 段", fontSize = 14.sp, color = color)
+                    }
+                }
+            }
+        }
+        Text(
+            "学习记录仅保存在本机，${AdRuleLibrary.TTL_DAYS} 天后过期。可在「缓存」中清空规则及纠错记录。",
+            fontSize = 12.sp,
+            color = Color.LightGray,
+        )
+    }
+}
 
 /**
  * IP 选择弹框内容

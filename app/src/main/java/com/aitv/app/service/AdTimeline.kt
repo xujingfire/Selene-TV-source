@@ -25,6 +25,21 @@ class AdTimeline private constructor(private val cuts: List<Cut>) {
         return position
     }
 
+    /** 纠错后换源与保存净进度时计入这段正片，保留相邻已合并的其他剪辑点。 */
+    internal fun restore(startMs: Long, endMs: Long): AdTimeline {
+        if (startMs >= endMs) return this
+        return AdTimeline(buildList {
+            for (cut in cuts) {
+                if (cut.endMs <= startMs || cut.startMs >= endMs) {
+                    add(cut)
+                } else {
+                    if (cut.startMs < startMs) add(Cut(cut.startMs, startMs))
+                    if (cut.endMs > endMs) add(Cut(endMs, cut.endMs))
+                }
+            }
+        })
+    }
+
     companion object {
         /** 只保留按时间合并的区间，避免缓存分片地址、签名和密钥。 */
         fun fromRemoved(segments: List<HlsTimelineSegment>, removed: Set<Int>): AdTimeline {

@@ -24,6 +24,7 @@ internal object AdReview {
         val timeout: Timeout?,
         val verified: Map<Int, Boolean> = emptyMap(),
         val exceedsLimit: Boolean = false,
+        val copiedFrom: Map<Int, Int> = emptyMap(),
     ) {
         val timedOut get() = timeout != null
     }
@@ -60,6 +61,7 @@ internal object AdReview {
         timeoutMs: Long = 0,
         concurrency: Int = 3,
         probeTimeoutMs: Long = timeoutMs,
+        priority: Set<Int> = emptySet(),
         check: suspend (Int) -> Boolean? = { null },
     ): Result {
         val candidates = mutableMapOf<Int, AdTimeRange>()
@@ -81,7 +83,8 @@ internal object AdReview {
         // 完整重复插播已由本地规则确认。保留它们在候选表中，避免隐藏抽查再次命中。
         val targets = candidates.entries
             .filter { it.key !in sources && !it.value.repeatedInsert && it.value.confidence != AdConfidence.LOW }
-            .sortedBy { it.value.confidence != AdConfidence.MEDIUM }.take(MAX_CHECKS).map { it.key }
+            .sortedWith(compareBy({ it.key !in priority }, { it.value.confidence != AdConfidence.MEDIUM }))
+            .take(MAX_CHECKS).map { it.key }
         val gate = Semaphore(concurrency)
         val attempted = mutableSetOf<Int>()
         suspend fun review(indices: List<Int>) = coroutineScope {
@@ -149,6 +152,6 @@ internal object AdReview {
         val removedMs = removed.sumOf { segments[it].endMs - segments[it].startMs }
         val exceedsLimit = removed.isNotEmpty() && (removedMs <= 0L || removedMs > duration / 5 || removedMs > 180_000L)
         if (exceedsLimit) removed.clear()
-        return Result(removed, if (complete) null else stage, verified, exceedsLimit)
+        return Result(removed, if (complete) null else stage, verified, exceedsLimit, sources)
     }
 }

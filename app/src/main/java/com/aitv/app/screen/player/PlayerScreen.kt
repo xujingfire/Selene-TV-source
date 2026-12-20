@@ -18,12 +18,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
@@ -70,14 +73,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.aitv.app.model.PlayHistory
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.screen.detail.sourceKey
+import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.AppDataService
+import com.aitv.app.ui.DialogButton
 
 private const val SEEK_STEP_MS = 10_000L
 private const val AUTO_HIDE_MS = 5_000L
@@ -166,6 +173,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 切集准备期间后端还指向旧集，不能用旧位置渲染新集或记进度。
     val playback = activePlayback
+    var restoreMenuOpen by remember(playback, panelOpen) { mutableStateOf(false) }
     val isPlaying = playback != null && controller.isPlaying
     val positionMs = if (playback == null) pendingStartMs else controller.positionMs
     val durationMs = if (playback != null && controller.durationMs > 0) controller.durationMs
@@ -322,17 +330,19 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         controller.load(loaded.prepared.playUrl, loaded.startMs, playWhenReady && hostResumed)
     }
 
-    fun restoreOriginal(automatic: Boolean) {
+    fun restoreOriginal(automatic: Boolean, correction: AdCorrection? = null) {
         val loaded = activePlayback ?: return
-        val original = loaded.restoreOriginal(controller.positionMs, controller.hasStarted) ?: return
+        val original = loaded.restoreOriginal(controller.positionMs, controller.hasStarted, correction?.startMs) ?: return
         if (automatic) {
             android.util.Log.w(
                 "AdSkipService",
                 "stage=playback fallback=original reason=player_error started=${controller.hasStarted}",
             )
         }
-        val playWhenReady = automatic || !controller.hasStarted || controller.isPlaying || controller.isBuffering
-        originalOnly[loaded.key] = loaded.prepared.timeline
+        val playWhenReady = automatic || correction != null || !controller.hasStarted ||
+            controller.isPlaying || controller.isBuffering
+        val timeline = loaded.prepared.timeline
+        originalOnly[loaded.key] = if (correction == null) timeline else timeline.restore(correction.startMs, correction.endMs)
         panelOpen = false
         loadPlayback(original, playWhenReady)
         playbackNotice = PlaybackNotice(
@@ -340,6 +350,22 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             warning = automatic,
             waitForStart = playWhenReady,
         )
+        // 仅用户明确选中的时段可以纠错。写库不阻塞原片起播，也不覆盖下一集的提示。
+        if (correction != null) scope.launch {
+            val saved = try {
+                AdSkipService.reportFalsePositive(correction)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (activePlayback === original && controller.error == null) {
+                playbackNotice = PlaybackNotice(
+                    if (saved) "已将该段标记为正片，正在回看" else "本集已恢复原片，纠错未保存",
+                    warning = !saved,
+                )
+            }
+        }
         wake()
     }
 
@@ -1088,7 +1114,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            val hint = if (playback?.canRestore == true) "详情 · 选集 · 换源 · 恢复原片" else "详情 · 选集 · 换源"
+                            val hint = when {
+                                playback?.canRestore != true -> "详情 · 选集 · 换源"
+                                playback.prepared.corrections.isEmpty() -> "详情 · 选集 · 换源 · 恢复原片"
+                                else -> "详情 · 选集 · 换源 · 恢复原片或纠错"
+                            }
                             Text(text = hint, color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
                         }
                     }
@@ -1154,7 +1184,12 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     onTabChange = { panelTab = it },
                     onNextEpisode = { goNext() },
                     onRestoreOriginal = if (playback?.canRestore == true) {
-                        { if (activePlayback === playback) restoreOriginal(automatic = false) }
+                        {
+                            if (activePlayback === playback) {
+                                if (playback.prepared.corrections.isEmpty()) restoreOriginal(automatic = false)
+                                else restoreMenuOpen = true
+                            }
+                        }
                     } else null,
                     onPickEpisode = { idx ->
                         saveProgress(force = true)
@@ -1209,11 +1244,75 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             }
         }
 
+        if (restoreMenuOpen && playback != null) {
+            RestoreOriginalMenu(
+                corrections = playback.prepared.corrections,
+                onDismiss = { restoreMenuOpen = false },
+                onRestore = { correction ->
+                    if (activePlayback === playback && restoreMenuOpen) {
+                        restoreMenuOpen = false
+                        restoreOriginal(automatic = false, correction = correction)
+                    }
+                },
+            )
+        }
+
         // 二次返回退出提示（自绘，不用系统 Toast）
         BackExitHint(
             visible = backExitArmed,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 130.dp),
         )
+    }
+}
+
+/** 焦点默认落在普通恢复。纠错时按原片时间选段，避免把其他插播也一并判为正片。 */
+@Composable
+private fun RestoreOriginalMenu(
+    corrections: List<AdCorrection>,
+    onDismiss: () -> Unit,
+    onRestore: (AdCorrection?) -> Unit,
+) {
+    Popup(
+        alignment = Alignment.Center,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true, dismissOnBackPress = true),
+    ) {
+        val first = remember { FocusRequester() }
+        Column(
+            modifier = Modifier
+                .width(400.dp)
+                .heightIn(max = 360.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFA101010))
+                .padding(18.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("本集恢复原片", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            DialogButton(
+                text = "仅恢复原片，保留当前进度",
+                onClick = { onRestore(null) },
+                modifier = Modifier.focusRequester(first),
+                isPrimary = true,
+            )
+            Text(
+                "选择误删的原片时段，播放器会在本机将它标记为正片，并从该段开头播放。",
+                color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp,
+            )
+            for (cut in corrections) {
+                DialogButton(
+                    text = "误删正片  ·  ${formatTime(cut.startMs)} – ${formatTime(cut.endMs)}",
+                    onClick = { onRestore(cut) },
+                )
+            }
+        }
+        LaunchedEffect(Unit) {
+            repeat(5) {
+                if (runCatching { first.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+                kotlinx.coroutines.delay(40)
+            }
+        }
     }
 }
 
