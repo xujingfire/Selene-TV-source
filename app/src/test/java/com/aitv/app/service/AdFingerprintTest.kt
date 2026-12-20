@@ -127,6 +127,25 @@ class AdFingerprintTest {
     }
 
     @Test
+    fun a_manual_digest_survives_restart_without_frames_and_can_be_revoked() {
+        val file = temp.newFile()
+        val hash = "a1".repeat(32)
+        val sample = AdFingerprintLibrary.Entry(null, 0, hash, 3_000L)
+        AdFingerprintLibrary(file).rememberSamples(listOf(sample, sample.copy(digest = "invalid"))) { true }
+        val library = AdFingerprintLibrary(file)
+        assertEquals(1, library.count())
+        assertNotNull(library.manualMatch(hash, 3_001L))
+        assertNull(library.manualMatch(hash, 3_100L))
+        assertFalse(library.hasDuration(3_000L))
+        // 同一素材再次标记时可复用已有画面特征，容忍清单毫秒舍入。
+        library.rememberSamples(listOf(sample.copy(signature = signature(ms = 3_001L)))) { true }
+        assertNotNull(library.manualMatch(hash, 3_000L)?.signature)
+        assertEquals(1, library.count())
+        library.forget(emptyList(), setOf(hash))
+        assertEquals(0, AdFingerprintLibrary(file).count())
+    }
+
+    @Test
     fun corrupt_storage_starts_empty_and_can_be_replaced() {
         val file = temp.newFile().apply { writeText("[{") }
         val store = AdFingerprintLibrary(file)

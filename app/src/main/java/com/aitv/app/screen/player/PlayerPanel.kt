@@ -122,6 +122,7 @@ fun PlayerPanel(
     onSpeedTest: () -> Unit = {},
     onStopSpeedTest: () -> Unit = {},
     onRestoreOriginal: (() -> Unit)? = null,
+    onMarkAd: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tabs = remember(epCount, sources.size) {
@@ -138,6 +139,7 @@ fun PlayerPanel(
     val epFocus = remember { FocusRequester() }
     val srcFocus = remember { FocusRequester() }
     val restoreFocus = remember { FocusRequester() }
+    val markFocus = remember { FocusRequester() }
     val enterContent: () -> Unit = {
         val fr = when (tab) {
             PanelTab.Detail -> detailFocus
@@ -154,7 +156,7 @@ fun PlayerPanel(
         }
     }
 
-    val compact = onRestoreOriginal != null && LocalConfiguration.current.screenWidthDp < 500
+    val compact = onRestoreOriginal != null && LocalConfiguration.current.screenWidthDp < 600
     val sidePadding = if (compact) 16.dp else 56.dp
     Column(
         modifier = modifier
@@ -182,21 +184,28 @@ fun PlayerPanel(
                     isFirst = index == 0,
                     isLast = index == tabs.lastIndex,
                     compact = compact,
-                    rightTarget = if (onRestoreOriginal != null) restoreFocus else FocusRequester.Cancel,
+                    rightTarget = when {
+                        onMarkAd != null -> markFocus
+                        onRestoreOriginal != null -> restoreFocus
+                        else -> FocusRequester.Cancel
+                    },
                     onEnterContent = enterContent,
                     onFocused = { onTabChange(t) },
                     modifier = if (t == tab) Modifier.focusRequester(activeTabFocus) else Modifier,
                 )
             }
-            if (onRestoreOriginal != null) {
+            if (onMarkAd != null || onRestoreOriginal != null) {
                 Spacer(Modifier.weight(1f))
+            }
+            @Composable
+            fun action(label: String, focus: FocusRequester, previous: FocusRequester, next: FocusRequester, click: () -> Unit) {
                 Surface(
-                    onClick = onRestoreOriginal,
+                    onClick = click,
                     modifier = Modifier
-                        .focusRequester(restoreFocus)
+                        .focusRequester(focus)
                         .focusProperties {
-                            left = activeTabFocus
-                            right = FocusRequester.Cancel
+                            left = previous
+                            right = next
                             up = scrubberFocus
                             down = FocusRequester.Cancel
                         },
@@ -209,12 +218,20 @@ fun PlayerPanel(
                     ),
                 ) {
                     Text(
-                        text = if (compact) "恢复原片" else "本集恢复原片",
+                        text = label,
                         fontSize = 15.sp, fontWeight = FontWeight.W600,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = if (compact) 6.dp else 14.dp, vertical = 9.dp),
                         maxLines = 1,
                     )
                 }
+            }
+            if (onMarkAd != null) {
+                action("这是广告", markFocus, activeTabFocus,
+                    if (onRestoreOriginal != null) restoreFocus else FocusRequester.Cancel, onMarkAd)
+            }
+            if (onRestoreOriginal != null) {
+                action(if (compact) "恢复原片" else "本集恢复原片", restoreFocus,
+                    if (onMarkAd != null) markFocus else activeTabFocus, FocusRequester.Cancel, onRestoreOriginal)
             }
         }
 

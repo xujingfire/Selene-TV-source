@@ -41,12 +41,14 @@ class AdBreakLibraryTest {
         val library = AdBreakLibrary(file) { now }
         assertEquals(Long.MAX_VALUE, library.nextExpiryMs())
         library.rememberAll(listOf(work(1)))
+        assertFalse(library.isConfirmed(work(1).fingerprint))
         assertEquals(61 * day, library.nextExpiryMs())
         assertTrue(file.setLastModified(day))
         now += 59 * day
         library.rememberAll(listOf(work(1)))
         assertEquals(day, file.lastModified())
         library.rememberAll(listOf(work(2, true)))
+        assertTrue(library.isConfirmed(work(1).fingerprint))
         assertEquals(Evidence(2, 1), library.evidence(work(3)))
         now += day
         assertEquals(Evidence(1, 1), library.evidence(work(3)))
@@ -57,6 +59,7 @@ class AdBreakLibraryTest {
         now += 59 * day
         assertEquals(1, library.count())
         now += day
+        assertFalse(library.isConfirmed(work(1).fingerprint))
         assertEquals(0, AdBreakLibrary(file) { now }.count())
     }
 

@@ -52,7 +52,9 @@ internal class AdFingerprint private constructor(
             return AdFingerprint(durationMs, visual.first, visual.middle, visual.last, sound)
         }
 
-        fun audioFromSegment(data: ByteArray): Long? = AdFingerprintAudio.decode(data)
+        fun audioFromSegment(data: ByteArray): Long? = audioFromSegment(AdSegmentInput.memory(data))
+
+        fun audioFromSegment(data: AdSegmentInput): Long? = AdFingerprintAudio.decode(data)
 
         internal fun fromHashes(hashes: List<Long>, audio: Long?, durationMs: Long): AdFingerprint? {
             if (hashes.size != 3) return null

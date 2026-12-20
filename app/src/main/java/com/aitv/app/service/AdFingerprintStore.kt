@@ -26,7 +26,9 @@ internal object AdFingerprintStore {
     fun count(): Int = library.count()
     fun breakCount(): Int = breaks.count()
     fun match(signature: AdFingerprint): Boolean = library.match(signature)
-    fun forget(samples: List<AdFingerprint>) = library.forget(samples)
+    fun forget(samples: List<AdFingerprint>, digests: Set<String> = emptySet()) = library.forget(samples, digests)
+    val manualVersion get() = library.manualVersion
+    fun manualMatch(digest: String, durationMs: Long) = library.manualMatch(digest, durationMs)
     fun remember(signature: AdFingerprint, source: String) = library.remember(signature, source)
     fun sample(signature: AdFingerprint, source: String, digest: String? = null) = library.sample(signature, source, digest)
     fun matchBytes(digest: String, durationMs: Long) = library.matchBytes(digest, durationMs)
@@ -42,12 +44,26 @@ internal object AdFingerprintStore {
 
 internal class AdFingerprintLibrary(private val file: File?, private val capacity: Int = 256) {
     @Serializable
-    data class Entry(val signature: AdFingerprint, val sourceHash: Long, val digest: String? = null)
+    data class Entry(
+        val signature: AdFingerprint?,
+        val sourceHash: Long,
+        val digest: String? = null,
+        // 仅用户明确确认的明文切片可以单独按字节摘要命中。旧记录仍沿用原来的双片规则。
+        val manualDurationMs: Long? = null,
+    ) {
+        fun valid() = if (manualDurationMs != null) {
+            manualDurationMs in 500L..60_000L && digest != null && digest.matches(Regex("[0-9a-f]{64}")) &&
+                (signature == null || (signature.valid() && signature.fitsDuration(manualDurationMs)))
+        } else signature?.valid() == true
+    }
+
+    @Volatile var manualVersion = 0
+        private set
 
     private val entries = runCatching {
         if (file == null || file.length() !in 1L..256 * 1024L) emptyList()
         else Json.decodeFromString<List<Entry>>(file.readText())
-            .filter { it.signature.valid() }
+            .filter { it.valid() }
             .takeLast(capacity)
     }.getOrDefault(emptyList()).toMutableList()
 
@@ -55,15 +71,18 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
     fun count(): Int = entries.size
 
     @Synchronized
-    fun hasDuration(durationMs: Long): Boolean = entries.any { it.signature.fitsDuration(durationMs) }
+    fun hasDuration(durationMs: Long): Boolean = entries.any { it.signature?.fitsDuration(durationMs) == true }
 
     @Synchronized
     fun match(signature: AdFingerprint): Boolean =
-        signature.valid() && entries.any { it.signature.matches(signature) }
+        signature.valid() && entries.any { it.signature?.matches(signature) == true }
 
     @Synchronized
-    fun forget(samples: List<AdFingerprint>) {
-        if (samples.isNotEmpty() && entries.removeAll { entry -> samples.any { entry.signature.matches(it) } }) {
+    fun forget(samples: List<AdFingerprint>, digests: Set<String> = emptySet()) {
+        if (entries.removeAll { entry ->
+                entry.digest in digests || samples.any { entry.signature?.matches(it) == true }
+            }) {
+            manualVersion++
             persist()
         }
     }
@@ -77,10 +96,15 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
 
     fun remember(signature: AdFingerprint, source: String) = rememberAll(listOf(signature to source))
 
-    // 二进制摘要只附着于已独立确认的三帧指纹。撤销误判和清空时一起删除。
+    // 自动学习仍需有效的三帧指纹。手动确认的无画面记录只通过 manualMatch 精确复用。
     @Synchronized
     fun matchBytes(digest: String, durationMs: Long): AdFingerprint? =
-        entries.firstOrNull { it.digest == digest && it.signature.fitsDuration(durationMs) }?.signature
+        entries.firstOrNull { it.digest == digest && it.signature?.fitsDuration(durationMs) == true }?.signature
+
+    @Synchronized
+    fun manualMatch(digest: String, durationMs: Long): Entry? = entries.firstOrNull {
+        it.manualDurationMs != null && it.digest == digest && kotlin.math.abs(it.manualDurationMs - durationMs) <= 2L
+    }
 
     fun sample(signature: AdFingerprint, source: String, digest: String? = null) =
         Entry(signature, sourceHash(source), digest?.takeIf { it.matches(Regex("[0-9a-f]{64}")) })
@@ -95,7 +119,11 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
         var changed = false
         for (entry in samples) {
             // 保留首次确认的特征，避免把相似样本不断写回造成匹配阈值漂移。
-            if (!entry.signature.valid() || match(entry.signature)) continue
+            if (!entry.valid()) continue
+            if (entry.manualDurationMs != null) {
+                entries.removeAll { it.digest == entry.digest }
+                manualVersion++
+            } else if (entry.signature?.let(::match) == true) continue
             entries.add(entry)
             if (entries.size > capacity) entries.removeAt(0)
             changed = true
@@ -106,6 +134,7 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
     @Synchronized
     fun clear() {
         entries.clear()
+        manualVersion++
         persist()
     }
 

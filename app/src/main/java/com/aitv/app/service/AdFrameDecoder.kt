@@ -13,17 +13,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.nio.ByteBuffer
 
-internal class SegmentDataSource(private val bytes: ByteArray) : MediaDataSource() {
-    override fun getSize() = bytes.size.toLong()
+internal class SegmentDataSource(private val source: AdSegmentInput) : MediaDataSource() {
+    override fun getSize() = source.size
     override fun close() = Unit
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (size == 0) return 0
-        if (position < 0 || position >= bytes.size) return -1
-        val pos = position.toInt()
-        val count = minOf(size, bytes.size - pos)
-        bytes.copyInto(buffer, offset, pos, pos + count)
-        return count
-    }
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int) =
+        source.readAt(position, buffer, offset, size)
 }
 
 /**
@@ -36,7 +30,7 @@ internal object AdFrameDecoder {
     private const val MAX_DECODE_NS = 1_500_000_000L
 
     suspend fun decode(
-        bytes: ByteArray,
+        input: AdSegmentInput,
         durationMs: Long,
         trace: (String) -> Unit = {},
     ): List<Bitmap>? {
@@ -45,7 +39,7 @@ internal object AdFrameDecoder {
         fun report(result: String) = trace("stage=$stage tookMs=${adElapsedMs(started)} result=$result")
         val extractor = MediaExtractor()
         try {
-            extractor.setDataSource(SegmentDataSource(bytes))
+            extractor.setDataSource(SegmentDataSource(input))
             val track = (0 until extractor.trackCount).firstOrNull {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             } ?: run {

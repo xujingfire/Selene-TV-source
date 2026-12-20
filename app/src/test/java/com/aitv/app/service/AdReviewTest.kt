@@ -169,9 +169,14 @@ class AdReviewTest {
     }
 
     @Test
-    fun refuses_excessive_total_removals() = runBlocking {
+    fun budget_keeps_complete_ranges_without_truncating_the_next_one() = runBlocking {
         val many = listOf(candidate(5, 18, AdConfidence.HIGH), candidate(40, 55, AdConfidence.HIGH),
             candidate(110, 120, AdConfidence.HIGH))
-        assertTrue(AdReview.decide(segments, many).removed.isEmpty())
+        val review = AdReview.decide(segments, many)
+        assertEquals((5..18).toSet() + (40..55), review.removed)
+        assertFalse(review.exceedsLimit)
+        val limited = AdReview.decide(segments, listOf(candidate(5, 35, AdConfidence.HIGH)))
+        assertTrue(limited.removed.isEmpty())
+        assertTrue(limited.exceedsLimit)
     }
 }

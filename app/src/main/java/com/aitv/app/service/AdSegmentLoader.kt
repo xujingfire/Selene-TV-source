@@ -15,7 +15,7 @@ internal class AdSegmentLoader(
     private val maxBytes: Int,
     private val cache: SmartSegmentCache? = null,
 ) {
-    class Data(val bytes: ByteArray, val key: ByteArray?, val digest: String? = null)
+    class Data(val bytes: ByteArray, val key: ByteArray?)
 
     private class KeySlot {
         val lock = Mutex()
@@ -26,18 +26,53 @@ internal class AdSegmentLoader(
     private class MissingPart : Exception()
     private val keys = ConcurrentHashMap<String, KeySlot>()
 
+    /** 先完成网络请求，再进入调用方的解码锁。智能模式在回调结束前持有同一份完整分片。 */
+    suspend fun <T> withInput(
+        segment: HlsTimelineSegment,
+        expectedDigest: String?,
+        trace: (String) -> Unit,
+        consume: suspend (AdSegmentInput) -> T?,
+    ): T? {
+        if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED) return null
+        suspend fun sample(input: AdSegmentInput): T? = try {
+            consume(input)
+        } finally {
+            input.report(trace)
+        }
+        val iv = if (segment.keyMethod == HlsDecryptor.Method.AES_128) {
+            HlsDecryptor.resolveIv(segment.ivHex, segment.sequence)
+        } else null
+        if (cache == null) {
+            if (expectedDigest != null) return null
+            val data = load(segment, trace) ?: return null
+            return sample(AdSegmentInput.memory(data.bytes, data.key, iv))
+        }
+        // 先取密钥再打开文件，网络等待期间不占用缓存。被淘汰或内容变化时不得重下或替换。
+        val digest = cache.digest(segment.url) ?: return null
+        if (expectedDigest != null && digest != expectedDigest) return null
+        val key = if (iv == null) null else loadKey(segment.keyUri ?: return null, trace) ?: return null
+        val start = System.nanoTime()
+        return cache.cached(segment.url)?.use { hit ->
+            if (hit.digest != digest) return@use null
+            trace("stage=shared_segment tookMs=${adElapsedMs(start)} bytes=${hit.size} paged=true")
+            sample(AdSegmentInput.cached(hit.input.channel, key, iv))
+        }
+    }
+
+    /** 未开启共享缓存的兼容模式沿用完整下载的体积上限。 */
     suspend fun load(segment: HlsTimelineSegment, trace: (String) -> Unit): Data? {
+        check(cache == null)
         if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED) return null
         if (segment.keyMethod == HlsDecryptor.Method.NONE) {
-            return fetchSegment(segment.url, trace)
+            return fetch(segment.url, trace)?.let { Data(it, null) }
         }
         val uri = segment.keyUri ?: return null
         // 任一路先失败就取消另一路，避免已知 404 或超限后还要等慢密钥。
         return try {
             coroutineScope {
-                val clip = async { fetchSegment(segment.url, trace) ?: throw MissingPart() }
+                val clip = async { fetch(segment.url, trace) ?: throw MissingPart() }
                 val key = loadKey(uri, trace) ?: throw MissingPart()
-                clip.await().let { Data(it.bytes, key, it.digest) }
+                Data(clip.await(), key)
             }
         } catch (_: MissingPart) {
             null
@@ -57,21 +92,6 @@ internal class AdSegmentLoader(
                 if (slot.bytes == null) keys.remove(uri, slot)
             }
             slot.bytes
-        }
-    }
-
-    private suspend fun fetchSegment(url: String, trace: (String) -> Unit): Data? {
-        if (cache == null) return fetch(url, trace)?.let { Data(it, null) }
-        val start = System.nanoTime()
-        // 智能模式只有预取和播放请求可以发起下载。文件已被淘汰就放弃本次抽帧。
-        val hit = cache.cached(url)
-        return hit?.use {
-            trace("stage=shared_segment tookMs=${adElapsedMs(start)} bytes=${it.size} limit=$maxBytes")
-            if (it.size !in 1L..maxBytes.toLong()) return@use null
-            val bytes = ByteArray(it.size.toInt())
-            java.io.DataInputStream(it.input).readFully(bytes)
-            // 复核期间同一地址可能已经被淘汰和重新下载，只采用实际抽帧文件的摘要。
-            Data(bytes, null, it.digest)
         }
     }
 

@@ -77,12 +77,14 @@ class AdSkipServiceTest {
     @Test
     fun skip_only_inside_the_confirmed_range_with_enough_time_remaining() {
         val range = AdTimeRange(10_000, 25_000, "插播")
-        assertFalse(range.canSkipAt(9_999, emptySet()))
-        assertTrue(range.canSkipAt(10_000, emptySet()))
-        assertFalse(range.canSkipAt(12_000, setOf(10_000L)))
-        assertFalse(range.canSkipAt(23_501, emptySet()))
-        assertFalse(range.canSkipAt(25_000, emptySet()))
-        assertFalse(AdTimeRange(30_000, 31_000, "短片").canSkipAt(30_000, emptySet()))
+        val skipped = SkippedAds(15_000)
+        assertFalse(skipped.canSkip(range, 9_999))
+        assertTrue(skipped.canSkip(range, 10_000))
+        assertFalse(skipped.canSkip(range, 23_501))
+        assertFalse(skipped.canSkip(range, 25_000))
+        assertFalse(skipped.canSkip(AdTimeRange(30_000, 31_000, "短片"), 30_000))
+        skipped.record(range)
+        assertFalse(skipped.canSkip(range, 12_000))
     }
 
     @Test
@@ -97,14 +99,51 @@ class AdSkipServiceTest {
     @Test
     fun rearms_only_after_seeking_well_before_the_ad() {
         val r = AdTimeRange(20_000L, 35_000L, "插播")
-        val skipped = mutableSetOf(r.startMs)
+        val skipped = SkippedAds(15_000)
+        skipped.record(r)
         // 回退在 3 秒以内（17_500ms）保持不重布防
-        AdSkipService.rearmSkippedRanges(skipped, 17_500L)
-        assertTrue(r.startMs in skipped)
+        skipped.rearm(17_500L)
+        assertFalse(skipped.canSkip(r, 20_000))
 
         // 回退到起点前超过 3 秒（16_500ms）-> 重新布防，再次播到该位置会再跳过
-        AdSkipService.rearmSkippedRanges(skipped, 16_500L)
-        assertFalse(r.startMs in skipped)
-        assertTrue(r.canSkipAt(20_000L, skipped))
+        skipped.rearm(16_500L)
+        assertTrue(skipped.canSkip(r, 20_000))
+    }
+
+    @Test
+    fun a_longer_confirmation_only_seeks_again_once_the_new_tail_is_reached() {
+        val skipped = SkippedAds(6_000)
+        val first = AdTimeRange(0, 3_000, "插播")
+        val full = first.copy(endMs = 6_000)
+        skipped.record(first, listOf(0 to "a"))
+        assertTrue(skipped.covered(0, "a"))
+        assertFalse(skipped.covered(0, "b"))
+        assertFalse(skipped.covered(1, "a"))
+        assertFalse(skipped.canSkip(full, 1_000))
+        assertTrue(skipped.canSkip(full, 3_000))
+        skipped.record(full, listOf(0 to "a", 1 to "b"))
+        assertFalse(skipped.canSkip(full, 3_000))
+        assertFalse(skipped.canSkip(full.copy(startMs = 2_000), 3_000))
+        skipped.rearm(0L)
+        assertTrue(skipped.canSkip(full, 0L))
+        assertFalse(skipped.covered(1, "b"))
+    }
+
+    @Test
+    fun rolling_budget_counts_only_new_time_across_rewind_extensions_and_reordered_candidates() {
+        val skipped = SkippedAds(9_000)
+        val end = AdTimeRange(60_000, 63_000, "较晚命中")
+        val middle = AdTimeRange(30_000, 33_000, "较早命中")
+        assertTrue(skipped.record(end))
+        skipped.rearm(0)
+        assertTrue(skipped.record(middle))
+        assertTrue(skipped.record(end.copy(endMs = 66_000)))
+        skipped.rearm(0)
+        // 余量为零时仍可重播同一段，但更早的新命中和新增尾部不能再触发跳转。
+        assertTrue(skipped.record(end))
+        assertTrue(skipped.record(middle))
+        assertFalse(skipped.record(AdTimeRange(6_000, 9_000, "开场后")))
+        assertFalse(skipped.record(end.copy(endMs = 69_000)))
+        assertTrue(skipped.record(end.copy(endMs = 66_000)))
     }
 }

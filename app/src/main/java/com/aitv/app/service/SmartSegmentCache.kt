@@ -2,8 +2,8 @@ package com.aitv.app.service
 
 import java.io.Closeable
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
-import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
@@ -27,7 +27,7 @@ internal class SmartSegmentCache(
     private val trace: (String) -> Unit = {},
 ) : Closeable {
     class Hit internal constructor(
-        val input: InputStream,
+        val input: FileInputStream,
         val size: Long,
         val digest: String,
         private val release: () -> Unit,

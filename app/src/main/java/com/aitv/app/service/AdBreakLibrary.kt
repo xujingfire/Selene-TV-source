@@ -99,6 +99,13 @@ internal class AdBreakLibrary(
         return Evidence(others.size, others.count { it.confirmed }, others.count { it.keyRestored })
     }
 
+    /** 已独立确认过的整段可用于重播和同剧下一集。只读命中不增加作品数，也不更新有效期。 */
+    @Synchronized
+    fun isConfirmed(fingerprint: String): Boolean {
+        val time = now()
+        return entries[fingerprint].orEmpty().any { it.confirmed && it.active(time) }
+    }
+
     @Synchronized
     fun rememberAll(
         observations: List<Observation>,

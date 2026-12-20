@@ -31,6 +31,29 @@ class AdDecisionTest {
         assertEquals(listOf(8), decision.confirmed(hits, emptySet(), bytes - 19))
     }
 
+    @Test fun weak_evidence_accepts_only_independent_adjacent_fingerprints_and_respects_vetoes() {
+        val ranges = listOf(range(1..2, AdConfidence.LOW), range(3..4, AdConfidence.LOW),
+            range(6..7, AdConfidence.LOW).copy(protectedContent = true), range(9..10, AdConfidence.LOW))
+        val review = AdReview.Result(emptySet(), null, mapOf(10 to false))
+        val decision = AdDecision(segments(), ranges, review)
+        val bytes = digests(1..10)
+        assertTrue(decision.confirmed(setOf(2, 3), emptySet(), bytes).isEmpty())
+        assertTrue(decision.confirmed(setOf(1, 2), emptySet(), bytes + (2 to "digest-1")).isEmpty())
+        assertTrue(decision.confirmed(emptySet(), setOf(1, 2), bytes).isEmpty())
+        assertEquals(listOf(1, 2), decision.confirmed(setOf(1, 2, 6, 7, 9, 10), emptySet(), bytes))
+        assertEquals(listOf(1), decision.confirmed(emptySet(), emptySet(), bytes, manual = setOf(1, 7, 9, 11)))
+    }
+
+    @Test fun later_small_break_still_fits_when_a_larger_break_would_overflow() {
+        val ranges = listOf(range(1..8), range(20..24), range(30..31))
+        val clips = segments(50) // 最多 10 个切片
+        val hits = (1..8).toSet() + (20..24) + (30..31)
+        val accepted = (1..8).toSet() + (30..31)
+        assertEquals(accepted, AdDecision(clips, ranges).preflight(hits.associateWith { true }))
+        val replay = AdDecision(clips, ranges, AdReview.Result(setOf(1, 2), null))
+        assertEquals((accepted - setOf(1, 2)).toList(), replay.confirmed(hits, emptySet(), digests(1..31)))
+    }
+
     @Test fun vetoed_predeleted_and_corrected_positions_cannot_return_as_matches_or_repeats() {
         val review = AdReview.Result(setOf(2, 3), null, mapOf(5 to false, 11 to false))
         val decision = AdDecision(segments(), listOf(range(5..6), range(13..14)), review)

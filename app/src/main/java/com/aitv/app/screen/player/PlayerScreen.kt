@@ -84,6 +84,7 @@ import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.AppDataService
+import com.aitv.app.service.ManualAdMarker
 import com.aitv.app.ui.DialogButton
 
 private const val SEEK_STEP_MS = 10_000L
@@ -177,6 +178,9 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     // 切集准备期间后端还指向旧集，不能用旧位置渲染新集或记进度。
     val playback = activePlayback
     var restoreMenuOpen by remember(playback, panelOpen) { mutableStateOf(false) }
+    val marker = playback?.prepared?.smart?.manual?.takeIf { it.enabled }
+    var markSelection by remember(playback) { mutableStateOf<ManualAdMarker.Selection?>(null) }
+    var resumeAfterMark by remember(playback) { mutableStateOf(false) }
     val isPlaying = playback != null && controller.isPlaying
     val positionMs = if (playback == null) pendingStartMs else controller.positionMs
     val durationMs = if (playback != null && controller.durationMs > 0) controller.durationMs
@@ -1205,6 +1209,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                             Spacer(modifier = Modifier.width(4.dp))
                             val hint = when {
                                 playback?.canRestore != true -> "详情 · 选集 · 换源"
+                                marker != null -> "详情 · 选集 · 换源 · 这是广告 · 恢复原片"
                                 playback.corrections.isEmpty() -> "详情 · 选集 · 换源 · 恢复原片"
                                 else -> "详情 · 选集 · 换源 · 恢复原片或纠错"
                             }
@@ -1272,6 +1277,19 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     tab = panelTab,
                     onTabChange = { panelTab = it },
                     onNextEpisode = { goNext() },
+                    onMarkAd = if (marker != null && controller.hasStarted) {
+                        {
+                            val selection = marker.selection(controller.positionMs)
+                            if (selection == null) {
+                                playbackNotice = PlaybackNotice("当前片段未完整缓存或已受正片保护", warning = true)
+                            } else {
+                                resumeAfterMark = playRequested
+                                playRequested = false
+                                controller.pause()
+                                markSelection = selection
+                            }
+                        }
+                    } else null,
                     onRestoreOriginal = if (playback?.canRestore == true) {
                         {
                             if (activePlayback === playback) {
@@ -1334,6 +1352,34 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     onSpeedTest = startSpeedTest,
                     onStopSpeedTest = stopSpeedTest,
                 )
+                }
+            }
+        }
+
+        val selection = markSelection
+        if (selection != null && playback != null) {
+            fun closeMark() {
+                markSelection = null
+                if (resumeAfterMark && playback === activePlayback) resumePlayback()
+                wake()
+            }
+            MarkAdMenu(selection, onDismiss = { closeMark() }) { first, last ->
+                val saved = try {
+                    playback.markAd(selection, first, last)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (playback === activePlayback && markSelection === selection) {
+                    if (saved) {
+                        seekManually(selection.parts[last].end)
+                        panelOpen = false
+                        playbackNotice = PlaybackNotice("已在本机学习并跳过 · 可在「恢复原片」中纠错", warning = false)
+                    } else {
+                        playbackNotice = PlaybackNotice("无法学习所选片段，请等播放稳定后重试", warning = true)
+                    }
+                    closeMark()
                 }
             }
         }
@@ -1579,7 +1625,7 @@ private fun PlayerScrubber(
 
 // ───────────────────────────── 工具 ─────────────────────────────
 
-private fun formatTime(ms: Long): String {
+internal fun formatTime(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
     val m = (total % 3600) / 60

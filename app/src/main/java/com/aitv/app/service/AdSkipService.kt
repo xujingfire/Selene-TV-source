@@ -46,7 +46,6 @@ data class PreparedPlayUrl(
 
 /** 点播列表预处理。播放和下一集预分析共享同一份限时缓存，取消时绝不发布未完成的列表。 */
 object AdSkipService {
-    internal const val REARM_BEFORE_START_MS = 3_000L
     private const val ANALYSIS_MS = 3_000L
     private const val FOREGROUND_REVIEW_MS = 8_000L
     private const val FOREGROUND_PROBE_MS = 2_800L
@@ -171,10 +170,20 @@ object AdSkipService {
             invalidate()
             AdFingerprintStore.rules.rememberAll(emptyList(), correction.rejected)
             AdFingerprintStore.breaks.rememberAll(emptyList(), correction.fingerprints)
-            AdFingerprintStore.forget(correction.signatures)
+            AdFingerprintStore.forget(correction.signatures, correction.digests)
             true
         }
     }
+
+    /** 手动选择仅记住这批文件，不给影片、域名或目录规则投票。 */
+    internal fun recordManual(revision: Int, entries: List<AdFingerprintLibrary.Entry>, valid: () -> Boolean): Boolean =
+        synchronized(writes) {
+            if (generation.get() != revision || !valid() || entries.isEmpty() || entries.any { !it.valid() }) {
+                return@synchronized false
+            }
+            AdFingerprintStore.rememberSamples(entries) { true }
+            true
+        }
 
     /** 仅在实际播放中合并独立复核的新证据。预热本身、单个隐藏疑点和本地复用均不能训练库。 */
     internal fun recordPlayback(
@@ -443,15 +452,6 @@ object AdSkipService {
             corrections = learning?.corrections(segments, result, crossFilm?.candidates.orEmpty(),
                 signatures, revision).orEmpty(),
         )
-    }
-
-    /**
-     * 当播放进度回退到已跳过广告起点前超过 [REARM_BEFORE_START_MS] 时重新布防，
-     * 使得用户拖回重看时再次播到广告仍会自动跳过。
-     */
-    fun rearmSkippedRanges(skippedStartTimesMs: MutableSet<Long>, positionMs: Long) {
-        if (skippedStartTimesMs.isEmpty()) return
-        skippedStartTimesMs.removeAll { startMs -> positionMs < startMs - REARM_BEFORE_START_MS }
     }
 
     fun formatSkipMessage(range: AdTimeRange, currentPositionMs: Long): String {

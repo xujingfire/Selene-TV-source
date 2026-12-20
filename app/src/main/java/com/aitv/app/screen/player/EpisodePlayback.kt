@@ -4,6 +4,7 @@ import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipFailure
 import com.aitv.app.service.AdTimeRange
 import com.aitv.app.service.AdTimeline
+import com.aitv.app.service.ManualAdMarker
 import com.aitv.app.service.PreparedPlayUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -49,6 +50,14 @@ internal class EpisodePlayback private constructor(
         private set
 
     fun contentPositionMs(positionMs: Long) = contentTimeline.toFilteredMs(prepared.timeline.toOriginalMs(positionMs))
+
+    suspend fun markAd(selection: ManualAdMarker.Selection, first: Int, last: Int): Boolean {
+        if (closed || pendingSeek != null) return false
+        val mark = prepared.smart?.manual?.mark(selection, first, last) ?: return false
+        if (closed) return false
+        contentTimeline = contentTimeline.withCut(mark.startMs, mark.endMs)
+        return true
+    }
 
     val corrections: List<AdCorrection>
         get() {

@@ -20,7 +20,10 @@ internal class AdRecognitionEngine(
 ) {
     class Features(val signature: AdFingerprint?, val jpeg: String?)
     // false 是明确的正片反证，null 是本次未能判定，二者不能相互替代。
-    class Evidence(val ad: Boolean?, val signature: AdFingerprint? = null, val fromAi: Boolean = false)
+    class Evidence(
+        val ad: Boolean?, val signature: AdFingerprint? = null, val fromAi: Boolean = false,
+        val manual: Boolean = false,
+    )
 
     private data class Identity(
         val content: String, val duration: Long, val method: HlsDecryptor.Method, val key: String?, val iv: String?,
@@ -36,7 +39,8 @@ internal class AdRecognitionEngine(
     private val loader = FrameWatermarkDetector.newAdSegmentLoader(lowRam, cache)
     private val slots = ConcurrentHashMap<Identity, Slot>()
     private val attempts = AtomicInteger()
-    val canRequestVision get() = allowVision && attempts.get() < AdReview.MAX_CHECKS
+    val remainingVisionChecks get() = if (allowVision) (AdReview.MAX_CHECKS - attempts.get()).coerceAtLeast(0) else 0
+    val canRequestVision get() = remainingVisionChecks > 0
 
     private fun key(clip: HlsTimelineSegment, digest: String?): Identity {
         val iv = if (clip.keyMethod == HlsDecryptor.Method.NONE) null else
@@ -50,11 +54,24 @@ internal class AdRecognitionEngine(
         val known = slots[id]?.result
         if (known?.fromAi == true) return known
         if (audit) return known?.takeIf { it.ad == null }
-        if (known?.ad == true) return known
         if (useLibrary && digest != null && clip.keyMethod == HlsDecryptor.Method.NONE) {
+            AdFingerprintStore.manualMatch(digest, id.duration)?.let { return Evidence(true, it.signature, manual = true) }
+            if (known?.ad == true) return known
             AdFingerprintStore.matchBytes(digest, id.duration)?.let { return Evidence(true, it) }
         }
         return known
+    }
+
+    /** 手动确认时允许采集新时长的指纹，不消耗视觉请求，也不把画面编码成截图。 */
+    suspend fun manualFingerprint(clip: HlsTimelineSegment, digest: String): AdFingerprint? {
+        if (!useLibrary || !valid()) return null
+        lookup(clip, digest, false)?.signature?.let { return it }
+        if (sampler != null) return sampler.invoke(clip, digest, false)?.signature
+        return FrameWatermarkDetector.sampleAdSegment(clip, loader, lowRam,
+            { trace("$it index=${clip.index} manual=true") }, digest,
+        ) { frames, bytes ->
+            AdFingerprint.create(frames, clip.endMs - clip.startMs) { AdFingerprint.audioFromSegment(bytes) }
+        }
     }
 
     suspend fun inspect(

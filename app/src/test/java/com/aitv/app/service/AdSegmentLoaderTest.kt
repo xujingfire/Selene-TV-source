@@ -5,6 +5,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -15,9 +18,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class AdSegmentLoaderTest {
+    @get:Rule val temp = TemporaryFolder()
     private val clip = ByteArray(64) { it.toByte() }
     private val key = ByteArray(16) { 7 }
     private val keyPath = "/private/key?token=secret"
@@ -31,13 +37,15 @@ class AdSegmentLoaderTest {
         val disconnected = CompletableDeferred<Unit>()
         val loader = AdSegmentLoader(MediaHttp.httpClient, maxBytes = 64)
 
-        suspend fun load(index: Int, keyPath: String? = null) = loader.load(
+        fun segment(index: Int, keyPath: String? = null) =
             HlsTimelineSegment(
                 index, index.toLong(), "$base/private/$index.ts?token=secret", 0L, 2_000L,
                 if (keyPath == null) HlsDecryptor.Method.NONE else HlsDecryptor.Method.AES_128,
                 keyPath?.let { base + it },
-            ),
-        ) { events.add(it) }
+            )
+
+        suspend fun load(index: Int, keyPath: String? = null) =
+            loader.load(segment(index, keyPath)) { events.add(it) }
 
         suspend fun serve(socket: Socket, reply: suspend Server.(String) -> Reply?) = socket.use {
             socket.soTimeout = 5_000
@@ -116,6 +124,59 @@ class AdSegmentLoaderTest {
         assertTrue(events.single().matches(
             Regex("stage=download tookMs=\\d+ headersMs=\\d+ declaredBytes=64 bytes=64 limit=64 result=ok"),
         ))
+    }
+
+    @Test fun large_cached_ts_and_encrypted_ts_can_be_read_backwards_without_a_second_download() {
+        // 3 MiB 的伪装 TS，在包头、页边界与尾部使用不同内容。
+        val header = 137
+        val plain = ByteArray(3 * 1024 * 1024) { (it * 3 + it / 65536).toByte() }
+        for (i in header until plain.size step 188) plain[i] = 0x47
+        val encrypted = Cipher.getInstance("AES/CBC/NoPadding").run {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(HlsDecryptor.resolveIv(null, 2)))
+            doFinal(plain)
+        }
+        runServer({ path ->
+            Reply(when {
+                path == keyPath -> key
+                path.contains("2.ts") -> encrypted
+                else -> plain
+            })
+        }) {
+            SmartSegmentCache(temp.root, MediaHttp.httpClient, plain.size.toLong()).use { cache ->
+                val shared = FrameWatermarkDetector.newAdSegmentLoader(lowRam = true, cache = cache)
+                for (segment in listOf(segment(1), segment(2, keyPath))) {
+                    val digest = checkNotNull(cache.open(segment.url)).use { it.digest }
+                    assertNull(shared.withInput<Boolean>(segment, "stale", {}) { error("不能读取不同内容") })
+                    val ok = shared.withInput(segment, digest, { events.add(it) }) { input ->
+                        assertTrue(input.prepareTs())
+                        val size = plain.size - header
+                        assertEquals(size.toLong(), input.size)
+                        val bytes = ByteArray(1_024)
+                        for (pos in listOf(0, 65_536 - header - 42, size - 36, 1_900_456, 17)) {
+                            val count = minOf(size - pos, bytes.size - 10)
+                            assertEquals(count, input.readAt(pos.toLong(), bytes, 10, bytes.size - 10))
+                            assertArrayEquals(plain.copyOfRange(header + pos, header + pos + count),
+                                bytes.copyOfRange(10, 10 + count))
+                        }
+                        assertEquals(-1, input.readAt(size.toLong(), bytes, 0, 1))
+                        assertEquals(0, input.readAt(size.toLong(), bytes, 0, 0))
+                        true
+                    }
+                    assertEquals(true, ok)
+                }
+                assertNull(shared.withInput<Boolean>(segment(1), null, {}) { error("已淘汰，禁止重新下载") })
+                assertArrayEquals(encrypted, cache.cached(segment(2).url)!!.use { it.input.readBytes() })
+                assertEquals(2, paths.count { ".ts" in it })
+                assertEquals(1, paths.count { it == keyPath })
+                assertEquals(1, events.count { it.startsWith("stage=decrypt ") && it.endsWith("paged=true") })
+            }
+        }
+    }
+
+    @Test fun malformed_or_truncated_cached_input_cannot_be_sampled() {
+        assertFalse(AdSegmentInput.memory(ByteArray(65_536)).prepareTs())
+        assertFalse(AdSegmentInput.memory(ByteArray(375) { 0x47 }).prepareTs())
+        assertFalse(AdSegmentInput.memory(ByteArray(1_023), key, ByteArray(16)).prepareTs())
     }
 
     @Test fun unknown_length_is_bounded_and_truncated_or_empty_clips_are_rejected() = runServer({ path ->

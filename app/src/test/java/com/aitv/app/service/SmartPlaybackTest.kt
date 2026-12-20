@@ -9,6 +9,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -94,6 +95,53 @@ class SmartPlaybackTest {
 
     private fun SmartAdSession.tick(ms: Long) = update(ms, true, false, 1f)
 
+    @Test fun manual_mark_uses_only_cached_clips_and_revokes_the_exact_replay() = runBlocking {
+        contents["/vod/index.m3u8"] = playlist(precut = true, medium = true)
+        val session = prepare().smart!!
+        val manual = checkNotNull(session.manual)
+        assertNull(manual.selection(24_000))
+        session.warmUp(24_000)
+        val choice = checkNotNull(manual.selection(24_500))
+        assertEquals(0..1, choice.suggested)
+        assertFalse(choice.allows(1, 2))
+        assertFalse(choice.allows(0, 4))
+        val before = calls.toList()
+        val mark = checkNotNull(manual.mark(choice, 0, 1))
+        assertEquals(before, calls.toList())
+        assertEquals(27_000L, mark.startMs)
+        assertEquals(33_000L, mark.endMs)
+        assertEquals(2, mark.digests.size)
+        assertEquals(2, AdFingerprintStore.count())
+        assertEquals(mark, session.corrections.single())
+        session.close()
+        // 换文件名、换目录、换签名，仍能复用手动确认的精确内容。
+        contents["/vod/index.m3u8"] = playlist()
+        contents["/vod/main/0.ts"] = "9.ts"
+        contents["/vod/main/1.ts"] = "10.ts"
+        val other = prepare().smart!!
+        other.warmUp(0)
+        assertEquals(6_000L, other.awaitSkip(0).endMs)
+        assertTrue(AdSkipService.reportFalsePositive(other.corrections.single()))
+        assertEquals(0, AdFingerprintStore.count())
+        assertNull(manual.mark(choice, 0, 1))
+    }
+
+    @Test fun manual_single_clip_refreshes_negative_scan_and_cannot_relearn_after_clear() = runBlocking {
+        contents["/vod/main/3.ts"] = "0.ts"
+        val session = prepare().smart!!
+        session.warmUp(0)
+        val marker = checkNotNull(session.manual)
+        val picked = checkNotNull(marker.selection(500))
+        assertEquals(0..0, picked.suggested)
+        repeat(3) { assertNull(session.tick(100)); delay(40) }
+        session.update(100, false, false, 1f)
+        assertNotNull(marker.mark(picked, 0, 0))
+        assertEquals(12_000L, session.awaitSkip(9_000).endMs)
+        AdSkipService.clearFingerprints()
+        assertNull(marker.mark(picked, 0, 0))
+        assertEquals(0, AdFingerprintStore.count())
+    }
+
     @Test fun smart_startup_never_pulls_distant_candidates_even_with_matching_sample_durations() = runBlocking {
         seed("other.ts")
         contents["/vod/index.m3u8"] = playlist(medium = true)
@@ -144,6 +192,111 @@ class SmartPlaybackTest {
         }
     }
 
+    @Test fun hidden_probe_revisits_the_preceding_cached_clip_after_an_async_hit() = runBlocking {
+        val segments = HlsAdAnalyzer.parseTimelineSegments(playlist(), url)
+        SmartSegmentCache(temp.root, MediaHttp.httpClient).use { cache ->
+            val checked = mutableListOf<Int>()
+            val engine = AdRecognitionEngine(cache, true, true, { true }, {},
+                vision = { true }, sampler = { segment, _, _ ->
+                    checked += segment.index
+                    AdRecognitionEngine.Features(null, "test")
+                })
+            val detector = SmartAdDetector(segments, AdReview.Result(emptySet(), null), emptyList(),
+                AdTimeline(), null, null, -1, cache, engine, hidden = true, playbackVision = true)
+            for (i in 3..4) checkNotNull(cache.open(segments[i].url)).close()
+            repeat(3) {
+                var queued: (suspend () -> Unit)? = null
+                assertTrue(detector.scan(3..4, emptyMap()) { work -> queued = work }.isEmpty())
+                queued?.invoke()
+            }
+            val skip = detector.scan(3..4, emptyMap()) { error("不应重复抽帧") }.single()
+            assertEquals(9_000L, skip.range.startMs)
+            assertEquals(15_000L, skip.range.endMs)
+            assertEquals(listOf(4, 3), checked)
+        }
+    }
+
+    @Test fun weak_signals_accept_confirmed_pairs_and_respect_correction_without_ai() = runBlocking {
+        val segments = HlsAdAnalyzer.parseTimelineSegments(playlist(), url)
+        val weak = listOf(AdTimeRange(27_000, 33_000, "同源转场", 9, 10, AdConfidence.LOW))
+        seed("9.ts", "10.ts")
+        SmartSegmentCache(temp.root, MediaHttp.httpClient).use { cache ->
+            val engine = AdRecognitionEngine(cache, true, true, { true }, {},
+                vision = { error("不应发送弱线索") }, sampler = { _, _, _ -> error("已知摘要不应抽帧") })
+            val library = AdRuleLibrary(null)
+            fun detector(): SmartAdDetector {
+                val learning = AdRuleLearning(library, canAudit = true)
+                return SmartAdDetector(segments, AdReview.Result(emptySet(), null), learning.protect(weak, segments),
+                    AdTimeline(), null, learning, -1, cache, engine, hidden = true, playbackVision = true)
+            }
+            val active = detector()
+            for (i in 9..10) checkNotNull(cache.open(segments[i].url)).close()
+            assertTrue(active.scan(9..9, emptyMap()) { error("不应复核") }.isEmpty())
+            val skip = active.scan(9..10, emptyMap()) { error("不应复核") }.single()
+            assertEquals(27_000L, skip.range.startMs)
+            val correction = requireNotNull(skip.correction)
+            assertEquals(2, correction.digests.size)
+            library.rememberAll(emptyList(), correction.rejected)
+            assertTrue(detector().scan(9..10, emptyMap()) { error("正片应受保护") }.isEmpty())
+        }
+    }
+
+    @Test fun manual_single_clip_and_its_revocation_refresh_an_existing_scan_without_rule_learning() = runBlocking {
+        val segments = HlsAdAnalyzer.parseTimelineSegments(playlist(), url)
+        val weak = listOf(AdTimeRange(27_000, 33_000, "同源转场", 9, 10, AdConfidence.LOW))
+        SmartSegmentCache(temp.root, MediaHttp.httpClient).use { cache ->
+            val engine = AdRecognitionEngine(cache, true, false, { true }, {})
+            val detector = SmartAdDetector(segments, AdReview.Result(emptySet(), null), weak,
+                AdTimeline(), null, null, -1, cache, engine, hidden = false)
+            val digest = "cd".repeat(32)
+            suspend fun scan() = detector.scan(9..9, mapOf(9 to digest)) { error("无需抽帧") }
+            assertTrue(scan().isEmpty())
+            AdFingerprintStore.rememberSamples(listOf(AdFingerprintLibrary.Entry(null, 0, digest, 3_000L))) { true }
+            val correction = requireNotNull(scan().single().correction)
+            assertEquals(setOf(AdRuleLearning.fileKey(segments[9].url)), correction.rejected)
+            assertEquals(setOf(digest), correction.digests)
+            AdFingerprintStore.forget(correction.signatures, correction.digests)
+            assertTrue(scan().isEmpty())
+        }
+    }
+
+    @Test fun signed_clear_breaks_match_complete_ordered_bytes_only_and_edges_cannot_supply_votes() = runBlocking {
+        val text = buildString {
+            appendLine("#EXTM3U\n#EXT-X-TARGETDURATION:6")
+            repeat(4) { group ->
+                if (group > 0) appendLine("#EXT-X-DISCONTINUITY")
+                repeat(25) { i -> appendLine("#EXTINF:6,\nmain/$group-$i.ts") }
+                appendLine("#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE")
+                val seconds = if (group == 1) "3.001" else "3"
+                appendLine("#EXTINF:$seconds,\npromo/a.ts?token=$group")
+                appendLine("#EXTINF:3,\npromo/b.ts?token=$group")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val plan = CrossFilmAds(CrossFilmAds.titleDigest("测试")!!, AdBreakLibrary(null))
+        val report = HlsAdAnalyzer.analyze(text, url, plan.candidates)
+        val segments = HlsAdAnalyzer.parseTimelineSegments(text, url)
+        val ranges = plan.applyTo(report.suspectedAdRanges, segments)
+        val review = AdReview.decide(segments, ranges)
+        assertTrue(review.removed.isEmpty())
+        assertEquals(3, plan.candidates.count { !it.lookupOnly })
+        val (first, second, third, tail) = plan.candidates
+        assertTrue(tail.lookupOnly)
+        SmartSegmentCache(temp.root, MediaHttp.httpClient).use { cache ->
+            val detector = SmartAdDetector(segments, review, ranges, AdTimeline(), plan, null, -1, cache,
+                AdRecognitionEngine(cache, true, false, { true }, {}), hidden = false)
+            suspend fun check(group: CrossFilmAds.Break, a: String = "first", b: String = "second") =
+                detector.scan(group.start..group.end, mapOf(group.start to a, group.end to b)) { error("不应发起复核") }
+            for (group in listOf(first, second, tail)) assertTrue(check(group).isEmpty())
+            assertTrue(check(third, "second", "first").isEmpty())
+            assertTrue(check(third, "first", "other").isEmpty())
+            assertEquals(4, check(third).size)
+            assertTrue(check(third, "new", "other").isEmpty())
+            assertEquals(0, AdFingerprintStore.count())
+            assertTrue(calls.isEmpty())
+        }
+    }
+
     private fun smallSession(bytes: Long): SmartBuffer {
         val cache = SmartSegmentCache(temp.root, MediaHttp.httpClient, bytes)
         val original = HlsAdAnalyzer.parseTimelineSegments(playlist(), url)
@@ -163,6 +316,35 @@ class SmartPlaybackTest {
             result = tick(ms)
         }
         result
+    }
+
+    @Test fun late_tail_confirmation_survives_eviction_of_already_skipped_prefix() = runBlocking {
+        val text = playlist(medium = true)
+        val segments = HlsAdAnalyzer.parseTimelineSegments(text, url)
+        val cache = SmartSegmentCache(temp.root, MediaHttp.httpClient, 17)
+        val releaseTail = CompletableDeferred<Unit>()
+        val engine = AdRecognitionEngine(cache, true, true, { true }, {},
+            vision = { if (it == "10") releaseTail.await(); true },
+            sampler = { part, _, _ -> AdRecognitionEngine.Features(null, part.index.toString()) })
+        val detector = SmartAdDetector(
+            segments, AdReview.Result(emptySet(), null), listOf(AdTimeRange(27_000, 33_000, "插播", 9, 10)),
+            AdTimeline(), null, AdRuleLearning(AdFingerprintStore.rules, false), -1,
+            cache, engine, hidden = false, playbackVision = true,
+        )
+        val smart = checkNotNull(SmartBuffer.create(HlsAdAnalyzer.absolutePlaylist(text, url), cache, detector) { true })
+        sessions += smart
+        smart.warmUp(27_000)
+        assertEquals(30_000L, smart.awaitSkip(27_000).endMs)
+        assertNull(smart.tick(27_000))
+        for (i in 11..12) checkNotNull(cache.open(segments[i].url)).close()
+        assertFalse(cache.contains(segments[9].url))
+        releaseTail.complete(Unit)
+        assertEquals(33_000L, smart.awaitSkip(30_000).endMs)
+        assertNull(smart.tick(30_000))
+        val correction = smart.corrections.single()
+        assertEquals(27_000L, correction.startMs)
+        assertEquals(33_000L, correction.endMs)
+        assertEquals(1, calls.count { it == "/vod/inserts/9.ts" })
     }
 
     @Test fun prefetch_only_warms_the_head_and_foreground_seeks_directly_to_the_resume_point() = runBlocking {

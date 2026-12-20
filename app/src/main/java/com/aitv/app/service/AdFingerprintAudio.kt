@@ -9,14 +9,14 @@ import java.nio.ByteOrder
 import java.util.concurrent.Semaphore
 import kotlin.math.roundToInt
 
-/** 复用已下载、解密的切片，在内存中读取前 384 毫秒 PCM；失败只影响匹配条件。 */
+/** 复用视频提取器的分片读取窗口，读取前 384 毫秒 PCM。失败只影响匹配条件。 */
 internal object AdFingerprintAudio {
     private const val WINDOWS = 8
     private const val WINDOW_MS = 48
     private val slots = Semaphore(2)
 
-    fun decode(data: ByteArray): Long? {
-        if (data.isEmpty() || !slots.tryAcquire()) return null
+    fun decode(data: AdSegmentInput): Long? {
+        if (data.size <= 0L || !slots.tryAcquire()) return null
         val start = System.nanoTime()
         try {
             val extractor = MediaExtractor()

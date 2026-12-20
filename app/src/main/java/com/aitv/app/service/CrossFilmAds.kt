@@ -6,13 +6,23 @@ import java.security.MessageDigest
 
 /** 一次点播的跨片比对。只在内存中查看原始地址，写盘和预分析缓存只传递摘要。 */
 internal class CrossFilmAds(private val title: String, private val library: AdBreakLibrary) {
-    data class Break(val start: Int, val end: Int, val fingerprint: String, val media: String, val durations: List<Double>)
+    data class Break(
+        val start: Int,
+        val end: Int,
+        val fingerprint: String,
+        val media: String,
+        val durations: List<Double>,
+        val lookupOnly: Boolean = false,
+    )
+
+    data class BufferedBreak(val indices: IntRange, val lookupOnly: Boolean)
 
     private data class Match(
         val observation: Observation,
         val indices: IntRange,
         val repeated: Boolean,
         val reused: Boolean,
+        val lookupOnly: Boolean,
     )
 
     val candidates = mutableListOf<Break>()
@@ -20,8 +30,9 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
     private var version = library.version
     private var expiresAt = Long.MAX_VALUE
     val hits get() = matches.count { it.reused }
-    // 播放中只对前后恢复同一密钥、夹在两段长正片间的完整明文插播做重复内容比较。
-    fun encryptedBreaks() = matches.filter { it.observation.keyRestored && !it.reused }.map { it.indices }
+    // 仅返回已通过分组、时长和加密检查的完整明文短段。动态签名绝不单凭路径直接过滤。
+    fun bufferedBreaks() = matches.filterNot { it.reused || it.repeated }
+        .map { BufferedBreak(it.indices, it.lookupOnly) }
     var pending: Update? = null
         private set
 
@@ -37,31 +48,35 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
         val byStart = candidates.associateBy { it.start }
         return ranges.map { range ->
             val clip = byStart[range.startSegmentIndex] ?: return@map range
-            if (clip.end != range.endSegmentIndex || range.confidence == AdConfidence.LOW ||
-                clip.start <= 0 || clip.end >= segments.lastIndex
+            if (clip.end != range.endSegmentIndex || range.protectedContent ||
+                clip.start !in segments.indices || clip.end !in clip.start..segments.lastIndex
             ) return@map range
             val indices = clip.start..clip.end
             if (indices.any { segments[it].keyMethod != HlsDecryptor.Method.NONE }) return@map range
-            val before = segments[clip.start - 1]
-            val after = segments[clip.end + 1]
-            val keyRestored = before.keyMethod == HlsDecryptor.Method.AES_128 &&
+            val before = segments.getOrNull(clip.start - 1)
+            val after = segments.getOrNull(clip.end + 1)
+            val edge = before == null || after == null
+            if (edge && !clip.lookupOnly) return@map range
+            val keyRestored = before != null && after != null && before.keyMethod == HlsDecryptor.Method.AES_128 &&
                 after.keyMethod == before.keyMethod && !before.keyUri.isNullOrBlank() &&
                 after.keyUri == before.keyUri && after.ivHex == before.ivHex && iv.matches(before.ivHex.orEmpty())
-            // 密钥轮换、缺失或未恢复时，沿用原来的逐片复核。
-            if (!keyRestored && (before.keyMethod != HlsDecryptor.Method.NONE ||
-                    after.keyMethod != HlsDecryptor.Method.NONE)
+            // 片中及靠近首尾的短段仍要检查两侧密钥是否一致。首、末段只有一侧可比较。
+            if (!edge && !keyRestored && (before?.keyMethod != HlsDecryptor.Method.NONE ||
+                    after?.keyMethod != HlsDecryptor.Method.NONE)
             ) return@map range
             val observation = Observation(clip.fingerprint, title, clip.media, keyRestored = keyRestored)
-            val evidence = library.evidence(observation)
-            // 有独立确认时直接复用。仅凭结构，须有 3 部均恢复原密钥，或至少 5 部独立作品。
-            val reuse = range.confidence == AdConfidence.MEDIUM &&
-                (evidence.confirmedWorks > 0 || (keyRestored && evidence.keyRestoredWorks >= 2) ||
-                    evidence.otherWorks >= 4)
+            // 首尾仅查已确认的精确素材，不查目录规则、不接受多作品猜测，也不训练任何库。
+            val lookupOnly = clip.lookupOnly || range.confidence == AdConfidence.LOW
+            val confirmed = library.isConfirmed(clip.fingerprint)
+            val reuse = !range.repeatedInsert && (confirmed || (!lookupOnly &&
+                range.confidence == AdConfidence.MEDIUM && library.evidence(observation).let {
+                    (keyRestored && it.keyRestoredWorks >= 2) || it.otherWorks >= 4
+                }))
             // 精确命中不产生目录规则的证据，目录规则命中也不能反向写入精确库。
-            if (!reuse && learning?.skipByRule(clip, observation, range, segments) == true) {
+            if (!lookupOnly && !reuse && learning?.skipByRule(clip, observation, range, segments) == true) {
                 return@map range.copy(confidence = AdConfidence.HIGH, repeatedInsert = true)
             }
-            matches += Match(observation, indices, range.repeatedInsert, reuse)
+            matches += Match(observation, indices, range.repeatedInsert, reuse, lookupOnly)
             if (reuse) range.copy(confidence = AdConfidence.HIGH, repeatedInsert = true) else range
         }
     }
@@ -82,7 +97,8 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
                 rejected += clip.fingerprint
                 continue
             }
-            if (review.timedOut || review.exceedsLimit || learning?.incompleteAudit(indices.first) == true) continue
+            if (match.lookupOnly || review.timedOut || review.exceedsLimit ||
+                learning?.incompleteAudit(indices.first) == true) continue
             val confirmed = !match.reused && indices.all { it in review.removed } &&
                 (match.repeated || indices.all { review.verified[it] == true })
             observations += clip.copy(confirmed = confirmed)

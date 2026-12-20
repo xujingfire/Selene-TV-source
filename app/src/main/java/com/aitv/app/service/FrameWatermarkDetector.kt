@@ -266,7 +266,11 @@ object FrameWatermarkDetector {
      * 扫描前 4KB 寻找连续 MPEG-TS 同步字节（0x47 间隔 188B），截去伪装头（如 PNG/JPG 伪装 TS 分片）。
      */
     internal fun trimToMpegTsSync(bytes: ByteArray): ByteArray {
-        if (bytes.size <= 188) return bytes
+        val offset = mpegTsOffset(bytes) ?: return bytes
+        return if (offset == 0) bytes else bytes.copyOfRange(offset, bytes.size)
+    }
+
+    internal fun mpegTsOffset(bytes: ByteArray): Int? {
         val sync = 0x47.toByte()
         val scanLimit = minOf(bytes.size - 189, 4096)
         for (i in 0..scanLimit) {
@@ -274,10 +278,10 @@ object FrameWatermarkDetector {
                 bytes[i + 188] == sync &&
                 (i + 376 >= bytes.size || bytes[i + 376] == sync)
             ) {
-                return if (i == 0) bytes else bytes.copyOfRange(i, bytes.size)
+                return i
             }
         }
-        return bytes
+        return null
     }
 
     // 低内存电视只允许一组本地解码器工作，前台和下一集预分析共用这把锁。
@@ -309,31 +313,27 @@ object FrameWatermarkDetector {
         lowRam: Boolean,
         trace: (String) -> Unit,
         expectedDigest: String?,
-        process: (List<Bitmap>, ByteArray) -> T?,
+        process: (List<Bitmap>, AdSegmentInput) -> T?,
     ): T? {
         val durationMs = segment.endMs - segment.startMs
         if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED || durationMs !in 500L..30_000L) {
             trace("stage=skip reason=unsupported_segment")
             return null
         }
-        val data = loader.load(segment, trace) ?: return null
-        if (expectedDigest != null && data.digest != expectedDigest) return null
-        return withDecoder(lowRam, trace) {
-            currentCoroutineContext().ensureActive()
-            val plain = if (data.key == null) data.bytes else adStep("decrypt", trace) {
-                HlsDecryptor.decryptCbc(data.bytes, data.key, HlsDecryptor.resolveIv(segment.ivHex, segment.sequence))
-            }
-            val bytes = trimToMpegTsSync(plain)
-            if (bytes.size < 376 || bytes[0] != 0x47.toByte() || bytes[188] != 0x47.toByte()) {
-                trace("stage=skip reason=invalid_ts")
-                return@withDecoder null
-            }
-            val frames = AdFrameDecoder.decode(bytes, durationMs, trace) ?: return@withDecoder null
-            try {
+        return loader.withInput(segment, expectedDigest, trace) { input ->
+            withDecoder(lowRam, trace) {
                 currentCoroutineContext().ensureActive()
-                process(frames, bytes)
-            } finally {
-                frames.forEach { it.recycle() }
+                if (!adStep("ts_header", trace) { input.prepareTs() }) {
+                    trace("stage=skip reason=invalid_ts")
+                    return@withDecoder null
+                }
+                val frames = AdFrameDecoder.decode(input, durationMs, trace) ?: return@withDecoder null
+                try {
+                    currentCoroutineContext().ensureActive()
+                    process(frames, input)
+                } finally {
+                    frames.forEach { it.recycle() }
+                }
             }
         }
     }

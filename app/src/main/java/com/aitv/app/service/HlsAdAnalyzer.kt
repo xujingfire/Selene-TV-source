@@ -1,6 +1,7 @@
 package com.aitv.app.service
 
 import java.net.URI
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 enum class AdConfidence { HIGH, MEDIUM, LOW }
@@ -13,6 +14,8 @@ data class AdTimeRange(
     val endSegmentIndex: Int = -1,
     val confidence: AdConfidence = AdConfidence.MEDIUM,
     val repeatedInsert: Boolean = false,
+    val openingCopy: Boolean = false,
+    val protectedContent: Boolean = false,
 )
 
 data class HlsStripResult(
@@ -57,6 +60,7 @@ object HlsAdAnalyzer {
 
     private enum class Evidence(val confidence: AdConfidence, val reason: String) {
         REPEATED_INSERT(AdConfidence.HIGH, "多次重复的独立插播"),
+        OPENING_COPY(AdConfidence.HIGH, "开场后与中插完全相同的插播"),
         EXPLICIT(AdConfidence.HIGH, "明确广告路径"),
         KEYWORD(AdConfidence.MEDIUM, "疑似广告路径"),
         SOURCE_BREAK(AdConfidence.MEDIUM, "分段处短暂切换来源或目录"),
@@ -77,10 +81,49 @@ object HlsAdAnalyzer {
         val pathEvidence: Evidence?,
     )
 
-    /**
-     * 片尾的独立短片至少两次原样出现在长正片之间，且整体占比很低时才免复核。
-     * 单独换源、重置加密或重复节目转场仍沿用普通的候选判定。
-     */
+    private const val CLEAR_KEY = "#EXT-X-KEY:METHOD=NONE"
+    private const val REPEATED_FRACTION = 0.05
+
+    private fun sameDuration(a: Double, b: Double) = (abs(a - b) * 1_000_000).roundToLong() <= 2_000L
+
+    // 去掉签名只用于排除重复证据。命中比对仍须保留完整 URL。
+    private fun asset(segment: SegmentInfo) = segment.url.substringBefore('?').substringBefore('#')
+
+    private fun movieBoundary(groups: List<List<SegmentInfo>>, i: Int) =
+        asset(groups[i - 1].last()) to asset(groups[i + 1].first())
+
+    private fun independentClip(group: List<SegmentInfo>, mainDir: String): Boolean {
+        val first = group.first()
+        if (first.host.isBlank() || first.dirPrefix.isBlank() || first.dirPrefix == mainDir ||
+            (first.keyBefore != null && !first.keyBefore.equals(CLEAR_KEY, true))
+        ) return false
+        return group.all { it.host == first.host && it.dirPrefix == first.dirPrefix } &&
+            group.drop(1).none { it.keyBefore != null } && group.distinctBy { it.url }.size == group.size
+    }
+
+    // 一个短片内部也可能有 DISCONTINUITY。仅合并同一独立目录、没有再次换密钥的连续片段，
+    // 原始切片、时间轴和清单中的分隔符均不改动。
+    private fun joinSplitInserts(
+        groups: List<List<SegmentInfo>>,
+        mainDir: String,
+    ): List<List<SegmentInfo>> {
+        val joined = mutableListOf<List<SegmentInfo>>()
+        for (group in groups) {
+            val previous = joined.lastOrNull()
+            val first = previous?.first()
+            if (previous != null && first != null && first.dirPrefix != mainDir &&
+                first.keyBefore.equals(CLEAR_KEY, true) && previous.size + group.size <= AdReview.MAX_CHECKS &&
+                group.last().endMs - first.startMs <= 60_000 &&
+                previous.all { it.host == first.host && it.dirPrefix == first.dirPrefix } &&
+                group.all { it.host == first.host && it.dirPrefix == first.dirPrefix && it.keyBefore == null }
+            ) {
+                joined[joined.lastIndex] = previous + group
+            } else joined += group
+        }
+        return joined
+    }
+
+    /** 跨域短片按完整有序地址分组。每种素材独立举证，片头和短片尾不能充当正片中间的插播。 */
     private fun markRepeatedInserts(
         groups: List<List<SegmentInfo>>,
         durations: List<Double>,
@@ -89,52 +132,82 @@ object HlsAdAnalyzer {
         evidence: Array<Evidence?>,
     ) {
         if (groups.size < 6 || mainHost.isBlank() || mainDir.isBlank()) return
-        val tail = groups.last()
-        if (tail.size < 2 || durations.last() !in 3.0..60.0) return
-        val first = tail.first()
-        if (first.dirPrefix.isBlank() || first.dirPrefix == mainDir || first.host.isBlank() ||
-            tail.any { it.dirPrefix != first.dirPrefix || it.host != first.host } ||
-            tail.all { it.url == first.url }
-        ) return
-
-        fun mainSection(i: Int): Boolean = durations[i] >= 60.0 &&
-            groups[i].all { it.host == mainHost && it.dirPrefix == mainDir }
-        fun matchesTail(i: Int): Boolean {
+        val movie = groups.map { group -> group.all { it.host == mainHost && it.dirPrefix == mainDir } }
+        fun longMovie(i: Int) = i in movie.indices && movie[i] && durations[i] >= 60.0
+        val firstBreak = movie.indexOfFirst { !it }
+        val lastBreak = movie.indexOfLast { !it }
+        val endMs = groups.last().last().endMs
+        val noKeys = groups.all { group -> group.none { it.keyBefore != null } }
+        val total = durations.sum()
+        val maxSeconds = total * REPEATED_FRACTION
+        val candidates = groups.indices.filter { i ->
             val group = groups[i]
-            if (group.size != tail.size || (i > 0 && !mainSection(i - 1))) return false
-            if (i != groups.lastIndex && !mainSection(i + 1)) return false
-            if (!group.first().keyBefore.equals("#EXT-X-KEY:METHOD=NONE", ignoreCase = true)) return false
-            // 按原顺序比较完整地址（含大小写和查询串）和每片时长。
-            return group.indices.all { j ->
-                (j == 0 || group[j].keyBefore == null) &&
-                    group[j].url == tail[j].url && group[j].durationSec == tail[j].durationSec
-            }
+            val first = group.first()
+            if (movie[i] || group.size < 2 || durations[i] !in 3.0..60.0 ||
+                (!noKeys && first.keyBefore == null) || !independentClip(group, mainDir) ||
+                group.all { asset(it) == asset(first) }
+            ) return@filter false
+
+            // 允许前几秒正片分成多个小段、或最后一条插播之后仍有短片尾。
+            (longMovie(i - 1) && longMovie(i + 1)) ||
+                (i == firstBreak && first.startMs < 60_000 && longMovie(i + 1)) ||
+                (i == lastBreak && endMs - group.last().endMs < 60_000 && longMovie(i - 1))
         }
-        val copies = groups.indices.filter(::matchesTail)
-        // 片头可能也是同一短片，但不能代替至少两次正片中间的完整插播。
-        if (copies.lastOrNull() != groups.lastIndex || copies.count { it > 0 } < 3 ||
-            copies.size * durations.last() > durations.sum() * 0.05
-        ) return
-        // 有些清单会将同一批插播改写为站内相对路径。缺少跨域证据时，仅接受完整交替的
-        // 「同一加密正片 → 另一目录的明文短片」至少五次，含片尾。不能单凭超限或换目录跳过。
-        if (first.host == mainHost) {
-            val start = copies.first()
-            if (copies.size < 5 || start !in 0..1) return
-            val movie = groups[1 - start].first()
-            val key = movie.keyBefore ?: return
-            val tag = HlsDecryptor.parseKeyTag(key, movie.url) ?: return
-            if (tag.method != HlsDecryptor.Method.AES_128 || tag.keyUri.isNullOrBlank() ||
-                !tag.ivHex.orEmpty().matches(Regex("0[xX][0-9a-fA-F]{32}"))
-            ) return
-            for ((i, copy) in copies.withIndex()) {
-                if (copy != 2 * i + start) return
-                if (copy == 0) continue
-                val main = groups[copy - 1]
-                if (main.first().keyBefore != key || main.count { it.keyBefore != null } != 1) return
+        val confirmed = mutableSetOf<Int>()
+        // 保留大小写、所有查询参数及顺序。动态签名只能在播放中通过缓存内容另行确认。
+        for (indices in candidates.groupBy { i -> groups[i].map { it.url } }.values) {
+            if (indices.size < 3) continue
+            // 用最常见的时长组合为基准，容许清单的毫秒级舍入，不允许相邻误差逐次累积。
+            val anchor = indices.groupBy { i -> groups[i].map { it.durationSec } }.values.maxBy { it.size }.first()
+            val copies = indices.filter { i ->
+                sameDuration(durations[i], durations[anchor]) && groups[i].indices.all { j ->
+                    sameDuration(groups[i][j].durationSec, groups[anchor][j].durationSec)
+                }
             }
+            // 循环播放同一个节目块时，重复的同一处转场不能作为多次独立的中插。
+            val middle = copies.filter { longMovie(it - 1) && longMovie(it + 1) }
+                .distinctBy { movieBoundary(groups, it) }.size
+            // 没有片尾副本时至少三次中插。没有任何密钥标记时再要求一次独立中插。
+            val required = if (noKeys) 4 else if (groups.lastIndex in copies) 2 else 3
+            if (middle < required || durations[anchor] * maxOf(3, required) > maxSeconds) continue
+            confirmed.addAll(copies)
         }
-        for (i in copies) {
+        // 同域没有跨域证据，仍须完整交替、正片加密、恢复同一密钥和显式 IV。
+        val local = confirmed.filterTo(mutableSetOf()) { groups[it].first().host == mainHost }
+        if (local.isNotEmpty() && !encryptedAlternation(groups, movie, local)) confirmed.removeAll(local)
+        // 大量重复的节目内容沿用整片比例保护，仅凭重复结构不能截取其中一部分。
+        if (confirmed.sumOf { durations[it] } >= total * 0.20) return
+
+        // 按完整区间计入 5% 上限。先保留中插和片尾判定，开场后的额外副本最后占用额度。
+        var remaining = maxSeconds
+        for (i in confirmed.sorted()) {
+            if (i == firstBreak && i > 0 && !longMovie(i - 1)) continue
+            if (durations[i] > remaining) continue
+            remaining -= durations[i]
             for (seg in groups[i]) evidence[seg.index] = Evidence.REPEATED_INSERT
+        }
+        if (firstBreak > 0 && firstBreak in confirmed && !longMovie(firstBreak - 1) &&
+            durations[firstBreak] <= remaining
+        ) {
+            for (seg in groups[firstBreak]) evidence[seg.index] = Evidence.OPENING_COPY
+        }
+    }
+
+    private fun encryptedAlternation(
+        groups: List<List<SegmentInfo>>,
+        movie: List<Boolean>,
+        inserts: Set<Int>,
+    ): Boolean {
+        if (inserts.size < 5) return false
+        val start = if (0 in inserts) 0 else 1
+        val key = groups[1 - start].first().keyBefore ?: return false
+        val tag = HlsDecryptor.parseKeyTag(key, groups[1 - start].first().url) ?: return false
+        if (tag.method != HlsDecryptor.Method.AES_128 || tag.keyUri.isNullOrBlank() ||
+            !tag.ivHex.orEmpty().matches(Regex("0[xX][0-9a-fA-F]{32}"))
+        ) return false
+        return groups.indices.all { i ->
+            if (i % 2 == start) i in inserts
+            else movie[i] && groups[i].first().keyBefore == key && groups[i].count { it.keyBefore != null } == 1
         }
     }
 
@@ -501,10 +574,10 @@ object HlsAdAnalyzer {
                 evidence.fill(decision, start, i)
             }
 
-            val groups = segments.groupBy { it.groupId }.values.toList()
+            val sections = segments.groupBy { it.groupId }.values.toList()
             if (mainDirectories != null && totalDuration >= 300.0) {
                 // 无插播的普通清单也能提供反证。只采信至少连续两分钟、同一完整目录的长段。
-                for (group in groups) {
+                for (group in sections) {
                     if (group.size < 12 || group.last().endMs - group.first().startMs < 120_000) continue
                     val first = group.first()
                     val prefix = first.url.substringBefore('?').substringBefore('#').substringBeforeLast('/') + "/"
@@ -514,14 +587,15 @@ object HlsAdAnalyzer {
                     }
                 }
             }
-            if (groups.size >= 2) {
-                val durations = groups.map { group -> group.sumOf { it.durationSec } }
-                val main = groups[durations.indices.maxBy { durations[it] }]
+            if (sections.size >= 2) {
+                val main = sections.maxBy { group -> group.sumOf { it.durationSec } }
                 val mainHost = main.groupingBy { it.host }.eachCount().maxBy { it.value }.key
                 val mainDir = main.groupingBy { it.dirPrefix }.eachCount().maxBy { it.value }.key
+                val groups = joinSplitInserts(sections, mainDir)
+                val durations = groups.map { group -> group.sumOf { it.durationSec } }
                 markRepeatedInserts(groups, durations, mainHost, mainDir, evidence)
                 if (breaks != null && mainHost.isNotBlank() && mainDir.isNotBlank()) {
-                    collectBreaks(groups, durations, mainHost, mainDir, breaks)
+                    collectBreaks(groups, durations, mainHost, mainDir, evidence, breaks)
                 }
                 for ((g, group) in groups.withIndex()) {
                     val duration = durations[g]
@@ -584,7 +658,8 @@ object HlsAdAnalyzer {
                     startSegmentIndex = start,
                     endSegmentIndex = index - 1,
                     confidence = signal.confidence,
-                    repeatedInsert = signal == Evidence.REPEATED_INSERT,
+                    repeatedInsert = signal == Evidence.REPEATED_INSERT || signal == Evidence.OPENING_COPY,
+                    openingCopy = signal == Evidence.OPENING_COPY,
                 ),
             )
         }
@@ -825,49 +900,62 @@ object HlsAdAnalyzer {
         }
     }
 
-    /** 只观察夹在两段长正片之间的完整独立短片。片头、片尾、单片和同目录转场均不参与跨片学习。 */
+    /** 仅两侧均为长正片的中插可以训练。靠近首尾的独立短片仅供查库，不为跨片规则投票。 */
     private fun collectBreaks(
         groups: List<List<SegmentInfo>>,
         durations: List<Double>,
         mainHost: String,
         mainDir: String,
+        evidence: Array<Evidence?>,
         output: MutableList<CrossFilmAds.Break>,
     ) {
         val total = durations.sum()
-        if (total < 300.0 || groups.size < 3) return
+        if (total < 300.0 || groups.size < 2) return
         fun isMovie(s: SegmentInfo) = s.host == mainHost && s.dirPrefix == mainDir
-        fun longMovie(i: Int) = durations[i] >= 60 && groups[i].all(::isMovie)
+        fun longMovie(i: Int) = i in groups.indices && durations[i] >= 60 && groups[i].all(::isMovie)
         // 不使用清单 URL 作影片身份。代理、签名和插播位置可能随请求变化。
         val media by lazy {
             val start = groups.first { it.any(::isMovie) }.first(::isMovie)
             val end = groups.last { it.any(::isMovie) }.last(::isMovie)
             CrossFilmAds.mediaDigest(start.url, end.url)
         }
-        var candidateSeconds = 0.0
-        for (i in 1 until groups.lastIndex) {
+        // 先为已经确认的重复段预留额度，避免叠加跨片命中后突破 5%。同一位置只计一次。
+        fun repeated(i: Int) = when (evidence[groups[i].first().index]) {
+            Evidence.REPEATED_INSERT, Evidence.OPENING_COPY -> true
+            else -> false
+        }
+        var remaining = total * REPEATED_FRACTION - groups.indices.sumOf { if (repeated(it)) durations[it] else 0.0 }
+        val seen = mutableSetOf<Pair<String, String>>()
+        val edges = mutableListOf<Int>()
+        val middle = mutableListOf<Int>()
+        for (i in groups.indices) {
             val group = groups[i]
             if (group.size !in 2..AdReview.MAX_CHECKS || durations[i] !in 3.0..60.0 ||
-                durations[i] > total * 0.05 || !longMovie(i - 1) || !longMovie(i + 1)
+                !independentClip(group, mainDir)
             ) continue
             val first = group.first()
             val last = group.last()
-            if (first.startMs < 120_000 || groups.last().last().endMs - last.endMs < 120_000 ||
-                first.host.isBlank() || first.dirPrefix.isBlank() || first.dirPrefix == mainDir ||
-                group.any { it.host != first.host || it.dirPrefix != first.dirPrefix } ||
-                group.drop(1).any { it.keyBefore != null } ||
-                (first.keyBefore != null && !first.keyBefore.equals("#EXT-X-KEY:METHOD=NONE", ignoreCase = true)) ||
-                group.distinctBy { it.url }.size != group.size
-            ) continue
-            // 多组候选合计也必须满足占比限制，不能用跨片规则绕过本片的重复插播保护。
-            candidateSeconds += durations[i]
-            if (output.size >= AdReview.MAX_CHECKS || candidateSeconds > total * 0.05) {
-                output.clear()
-                return
+            val atStart = first.startMs < 120_000
+            val atEnd = groups.last().last().endMs - last.endMs < 120_000
+            if (!longMovie(i - 1) && !(atStart && (i == 0 || groups[i - 1].all(::isMovie)))) continue
+            if (!longMovie(i + 1) && !(atEnd && (i == groups.lastIndex || groups[i + 1].all(::isMovie)))) continue
+            if (atStart || atEnd) edges += i
+            else if (seen.add(movieBoundary(groups, i))) middle += i
+        }
+        // 首尾查询不能挤占中插原有的名额。超出上限时保留已经通过检查的完整候选。
+        for (i in middle + edges) {
+            if (output.size >= AdReview.MAX_CHECKS) break
+            if (!repeated(i)) {
+                if (durations[i] > remaining) continue
+                remaining -= durations[i]
             }
+            val group = groups[i]
             // 保留完整地址（包括大小写和查询串）、播放顺序和每片原始时长。绝不只按文件名匹配。
             val fingerprint = CrossFilmAds.breakDigest(mainHost, group.map { it.url to it.durationSec })
-            output += CrossFilmAds.Break(first.index, last.index, fingerprint, media, group.map { it.durationSec })
+            output += CrossFilmAds.Break(group.first().index, group.last().index, fingerprint, media,
+                group.map { it.durationSec }, lookupOnly = i in edges)
         }
+        if (edges.isNotEmpty()) output.sortBy { it.start }
     }
 
     private fun emptyReport() = HlsAdReport(

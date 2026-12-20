@@ -22,8 +22,8 @@ internal class AdDecision(
                 continue
             }
             val indices = start..end
-            // 播放中不能用新命中推翻预审对同一候选段的正片判定。
-            if (range.confidence == AdConfidence.LOW ||
+            // 弱线索不在起播时发送复核，播放中仍可核对已知指纹。明确反证在两个阶段都受保护。
+            if (range.protectedContent || (review == null && range.confidence == AdConfidence.LOW) ||
                 (review != null && indices.any { review.verified[it] == false })
             ) protected.addAll(indices)
             for (i in indices) if (indexed.put(i, range) != null) valid = false
@@ -51,30 +51,65 @@ internal class AdDecision(
     }
 
     /** 播放中只接受有内容摘要的实证，预删部分已扣除，不再计入跳过区间。 */
-    fun confirmed(matches: Set<Int>, repeated: Set<Int>, checked: Map<Int, String>): List<Int> =
-        select(matches, repeated, checked).orEmpty().sorted()
+    fun confirmed(
+        matches: Set<Int>,
+        repeated: Set<Int>,
+        checked: Map<Int, String>,
+        manual: Set<Int> = emptySet(),
+    ): List<Int> = select(matches, repeated, checked, manual).orEmpty().sorted()
 
     private fun select(
         matches: Set<Int>,
         direct: Collection<Int>,
         checked: Map<Int, String>?,
+        manual: Set<Int> = emptySet(),
     ): Set<Int>? {
         fun eligible(i: Int) = i in segments.indices && i !in protected &&
             (checked == null || i in checked)
-        // 隐藏广告须有两个相邻、各自命中的切片。播放中还要求两份文件的摘要不同。
-        fun neighbor(i: Int, other: Int) = other in matches && other !in candidates && eligible(other) &&
+        // 弱线索与隐藏广告都须相邻双片命中，不能借用另一个候选段的证据。
+        fun neighbor(i: Int, other: Int) = other in matches && candidates[i] === candidates[other] && eligible(other) &&
             (checked == null || checked[i] != checked[other])
 
-        val selected = direct.filterTo(mutableSetOf()) { eligible(it) }
+        val selected = direct.filterTo(mutableSetOf()) { eligible(it) && candidates[it]?.confidence != AdConfidence.LOW }
+        // 用户亲自标注的完整切片摘要命中可以独立使用，仍需通过正片与时长保护。
+        manual.filterTo(selected, ::eligible)
         for (i in matches) {
-            if (eligible(i) && (i in candidates || neighbor(i, i - 1) || neighbor(i, i + 1))) selected += i
+            val strong = i in candidates && candidates.getValue(i).confidence != AdConfidence.LOW
+            if (eligible(i) && (strong || neighbor(i, i - 1) || neighbor(i, i + 1))) selected += i
+        }
+        if (selected.isEmpty()) return selected
+        if (selected.any { duration(it) <= 0 }) return null
+        if (selected.sumOf(::duration) <= remainingMs) return selected
+
+        // 不能为凑够上限截掉半段，也不能因最后多了一段让先前确认的整部影片回退。
+        // 明确路径及内容确认优先于结构推断，补认的开场副本最后计入。
+        val runs = mutableListOf<IntRange>()
+        var start = -1
+        var end = -1
+        for (i in selected.sorted()) {
+            if (start < 0 || i != end + 1 || candidates[i] !== candidates[end]) {
+                if (start >= 0) runs += start..end
+                start = i
+            }
+            end = i
+        }
+        runs += start..end
+        runs.sortBy { run ->
+            val range = candidates[run.first]
+            when {
+                range?.openingCopy == true -> 2
+                range?.repeatedInsert == true -> 1
+                else -> 0
+            }
         }
         var budget = remainingMs
-        for (i in selected) {
-            val ms = duration(i)
-            if (ms !in 1L..budget) return null
+        val kept = mutableSetOf<Int>()
+        for (run in runs) {
+            val ms = run.sumOf(::duration)
+            if (ms > budget) continue
+            kept.addAll(run)
             budget -= ms
         }
-        return selected
+        return kept.ifEmpty { null }
     }
 }

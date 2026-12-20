@@ -10,7 +10,23 @@ class AdCorrection internal constructor(
     internal val fingerprints: Set<String>,
     internal val signatures: List<AdFingerprint>,
     internal val revision: Int,
-)
+    internal val digests: Set<String> = emptySet(),
+) {
+    companion object {
+        /** 手动选择的片段可能与正片共用目录。仅撤销选中的文件与对应指纹。 */
+        internal fun forFiles(
+            segments: List<HlsTimelineSegment>,
+            indices: IntRange,
+            signatures: List<AdFingerprint>,
+            revision: Int,
+            digests: Set<String>,
+        ) = AdCorrection(
+            segments[indices.first].startMs, segments[indices.last].endMs,
+            indices.mapTo(mutableSetOf()) { AdRuleLearning.fileKey(segments[it].url) },
+            emptySet(), signatures, revision, digests,
+        )
+    }
+}
 
 /** 单次清单的规则判定与反馈。未进入前台播放前，所有证据都只保留在内存中。 */
 internal class AdRuleLearning(private val library: AdRuleLibrary, private val canAudit: Boolean) {
@@ -44,10 +60,10 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
     fun isAudit(index: Int) = candidates.any { it.audit && index in it.indices }
     fun incompleteAudit(start: Int) = start in incomplete
 
-    /** 反证先于路径规则、重复插播、跨片命中和视觉复核。保留 LOW 占位，避免隐藏抽查重新命中。 */
+    /** 反证先于路径规则、重复插播、跨片命中和视觉复核。弱线索本身不代表正片。 */
     fun protect(ranges: List<AdTimeRange>, segments: List<HlsTimelineSegment>): List<AdTimeRange> =
         ranges.map { range ->
-            if (range.confidence == AdConfidence.LOW) return@map range
+            if (range.protectedContent) return@map range
             val start = range.startSegmentIndex
             val end = range.endSegmentIndex
             val dir = directory(segments[start].url)
@@ -57,12 +73,9 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
                 (start + 1..end).all { directory(segments[it].url) == dir }
             if (dir != null && separate) for (i in start..end) directories[i] = dir
             if ((start..end).any { isProtected(it, segments) }) {
-                range.copy(confidence = AdConfidence.LOW, repeatedInsert = false)
+                range.copy(confidence = AdConfidence.LOW, repeatedInsert = false, protectedContent = true)
             } else range
         }
-
-    // 隐藏抽查和正片同目录，纠错只保护特定文件，不能将整部影片的目录都判成广告。
-    private fun fileKey(url: String) = CrossFilmAds.digest("file\n" + asset(url))
 
     fun isProtected(i: Int, segments: List<HlsTimelineSegment>): Boolean {
         val dir = directories[i]
@@ -77,6 +90,7 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
         range: AdTimeRange,
         segments: List<HlsTimelineSegment>,
     ): Boolean {
+        if (clip.lookupOnly) return false
         val dir = directories[clip.start] ?: return false
         val origin = origin(segments[clip.start - 1].url) ?: return false
         if (origin(segments[clip.end + 1].url) != origin) return false
@@ -141,6 +155,7 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
         breaks: List<CrossFilmAds.Break>,
         signatures: Map<Int, AdFingerprint>,
         revision: Int,
+        digests: Map<Int, String> = emptyMap(),
     ): List<AdCorrection> = buildList {
         val removed = review.removed
         // 片头/片尾的副本不独立参与跨片学习，反馈时也要找到同一素材在片中的精确记录。
@@ -163,6 +178,9 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
                 keys,
                 cut.flatMapTo(mutableSetOf()) { byFile[segments[it].url].orEmpty() },
                 cut.mapNotNull { signatures[review.copiedFrom[it] ?: it] }, revision,
+                cut.mapNotNullTo(mutableSetOf()) { index ->
+                    if (segments[index].keyMethod == HlsDecryptor.Method.NONE) digests[index] else null
+                },
             ))
         }
     }
@@ -170,6 +188,9 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
     companion object {
         private val generic = Regex("""(?i)(?:videos?|movies?|media|hls|ts|m3u8|live|vod|segments?|chunks?|files?|\d+p?)""")
         private fun asset(url: String) = url.substringBefore('?').substringBefore('#')
+
+        // 隐藏抽查和正片同目录，纠错只保护特定文件。
+        internal fun fileKey(url: String) = CrossFilmAds.digest("file\n" + asset(url))
 
         private fun origin(url: String) = runCatching { URI(url) }.getOrNull()?.let(::origin)
 

@@ -20,6 +20,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** 每次 load 独占一次生命周期。播放页只负责上报进度并将确认的跳转交给对应内核。 */
 interface SmartAdSession : AutoCloseable {
     val corrections: List<AdCorrection>
+    val manual: ManualAdMarker? get() = null
     val failed: Boolean get() = false
     fun preload() {}
     suspend fun warmUp(startMs: Long)
@@ -27,8 +28,36 @@ interface SmartAdSession : AutoCloseable {
     override fun close()
 }
 
-internal fun AdTimeRange.canSkipAt(positionMs: Long, skipped: Set<Long>) =
-    positionMs >= startMs && endMs - positionMs >= 1500L && startMs !in skipped
+/** 使用播放时钟的半开区间。内核尚未跳出上一段时不重复 seek，到达落点后允许跳过新确认的尾段。 */
+internal class SkippedAds(private var remainingMs: Long) {
+    private class Jump(val interval: LongRange, val digests: Map<Int, String>)
+    private val jumps = mutableListOf<Jump>()
+    private var charged = AdTimeline()
+
+    fun canSkip(range: AdTimeRange, positionMs: Long) =
+        positionMs >= range.startMs && range.endMs - positionMs >= 1_500L &&
+            jumps.none { positionMs in it.interval }
+
+    fun covered(index: Int, digest: String) = jumps.any { it.digests[index] == digest }
+
+    /** 只计自动跳过的并集。候选排序发生变化或用户回拖时，不能清空已经使用的额度。 */
+    fun record(range: AdTimeRange, identities: List<Pair<Int, String>> = emptyList()): Boolean {
+        val added = charged.toFilteredMs(range.endMs) - charged.toFilteredMs(range.startMs)
+        if (added !in 0L..remainingMs) return false
+        if (added > 0) {
+            charged = charged.withCut(range.startMs, range.endMs)
+            remainingMs -= added
+        }
+        jumps.removeAll { it.interval.first >= range.startMs && it.interval.last < range.endMs }
+        jumps += Jump(range.startMs until range.endMs, identities.toMap())
+        return true
+    }
+
+    fun rearm(positionMs: Long) {
+        // 允许从头重播开场插播，同时容忍 seek 落到前一个关键帧的偏差。
+        jumps.removeAll { positionMs == 0L || positionMs < it.interval.first - 3_000L }
+    }
+}
 
 internal class SmartBuffer private constructor(
     private val cache: SmartSegmentCache,
@@ -42,8 +71,9 @@ internal class SmartBuffer private constructor(
     override val failed get() = proxy.failed
     val playUrl get() = proxy.playUrl
     private val feedback = linkedMapOf<Long, AdCorrection>()
-    override val corrections get() = feedback.values.toList()
-    private val skipped = mutableSetOf<Long>()
+    override val manual get() = detector.manual
+    override val corrections get() = feedback.values + manual.corrections
+    private val skipped = SkippedAds(detector.remainingMs)
     private var download: Job? = null
     private var inspection: Job? = null
     private var review: Job? = null
@@ -199,7 +229,7 @@ internal class SmartBuffer private constructor(
             fetched = ConcurrentHashMap()
             delivered = ConcurrentHashMap()
             ready = emptyList()
-            AdSkipService.rearmSkippedRanges(skipped, from)
+            skipped.rearm(from)
         }
         if (moved || (!playing && !buffering)) {
             download?.cancel()
@@ -236,14 +266,18 @@ internal class SmartBuffer private constructor(
                 }
             }
         }
-        // 不提前截断正片，不在广告结束后多跳几百毫秒。每个位置只发出一次 seek。
+        // 被跳过的前缀可能已被缓存淘汰。新增尾段仍须逐片核对，若已知内容发生变化则整段放弃。
         for (skip in ready) {
             val range = skip.range
-            if (!range.canSkipAt(from, skipped) || skip.identities.any { (i, id) ->
-                    (delivered[i] ?: cache.digest(clips[i].url)) != id
+            if (!skipped.canSkip(range, from) || skip.identities.any { (i, id) ->
+                    val actual = delivered[i] ?: cache.digest(clips[i].url)
+                    if (actual == null) !skipped.covered(i, id) else actual != id
                 }) continue
-            skipped += range.startMs
-            skip.correction?.let { feedback[it.startMs] = it }
+            if (!skipped.record(range, skip.identities)) continue
+            skip.correction?.let { correction ->
+                feedback.values.removeAll { it.startMs >= correction.startMs && it.endMs <= correction.endMs }
+                feedback[correction.startMs] = correction
+            }
             log("skipMs=${range.endMs - from} clips=${skip.identities.size}")
             return range
         }

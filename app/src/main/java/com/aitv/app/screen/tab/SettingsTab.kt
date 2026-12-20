@@ -1004,7 +1004,7 @@ private fun AdSettings(visionConfigured: Boolean) {
         AdHint(when {
             !smart -> "兼容模式只在起播前过滤广告，不使用共享切片缓存。"
             !fingerprints -> "已开启临时缓冲。开启本地指纹学习后，可在播放中识别并跳过广告。"
-            else -> "支持的点播 M3U8 会在本机临时缓存切片，边播边识别。播放异常时可切换到兼容模式。"
+            else -> "支持的点播 M3U8 会边缓存边识别。遇到未跳过的广告，按 ↓ 选「这是广告」让本机学习。误标可在「恢复原片」中纠错。"
         })
         if (vision) {
             AdHint(when {

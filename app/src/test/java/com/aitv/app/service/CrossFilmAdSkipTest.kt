@@ -54,6 +54,20 @@ class CrossFilmAdSkipTest {
 
     private fun register(text: String) = requireNotNull(LocalM3u8Server.register(text))
 
+    private fun edgeBreaks(name: String): List<String> {
+        val boundary = "#EXT-X-DISCONTINUITY\n"
+        val text = playlist(name)
+        val header = text.substringBefore("#EXT-X-KEY:")
+        val (left, insert, right) = text.removePrefix(header).substringBefore("#EXT-X-ENDLIST").split(boundary)
+        val opening = left.substringBefore("#EXTINF:") + "#EXTINF:4,\nhttps://cdn.example/movie/$name/opening.ts\n"
+        return listOf(
+            listOf(insert, left, right),
+            listOf(opening, insert, left, right),
+            listOf(left, right, insert, opening),
+            listOf(left, right, insert),
+        ).map { header + it.joinToString(boundary) + "#EXT-X-ENDLIST\n" }
+    }
+
     private suspend fun expectOriginal(url: String, title: String) {
         val result = AdSkipService.prepareAdFreePlayUrl(url, title)
         assertNull(result.failure)
@@ -198,6 +212,38 @@ class CrossFilmAdSkipTest {
         }
         expectOriginal(register(playlist("single", lengths = listOf("4"))), "电影")
         assertEquals(0, AdFingerprintStore.breakCount())
+    }
+
+    @Test fun exact_confirmed_break_at_either_edge_is_read_only_even_for_another_episode() = runBlocking {
+        val known = AdSkipService.prepareAdFreePlayUrl(register(playlist("known", repeated = true)), "同一部剧")
+        assertEquals(20, known.removedSegmentCount)
+        val library = AdFingerprintStore.breaks
+        val version = library.version
+        for (text in edgeBreaks("episode")) {
+            val url = register(text)
+            val result = AdSkipService.prepareAdFreePlayUrl(url, "同一部剧")
+            assertNull(result.failure)
+            assertEquals(4, result.removedSegmentCount)
+            val kept = HlsAdAnalyzer.parseTimelineSegments(URL(result.playUrl).readText(), url)
+            assertEquals(HlsAdAnalyzer.parseTimelineSegments(text, url).filter { "/movie/" in it.url }.map { it.url },
+                kept.map { it.url })
+            assertTrue(kept.all { it.keyMethod == HlsDecryptor.Method.AES_128 })
+            assertEquals(version, library.version)
+            expectOriginal(register(text.replace("insert/0.ts", "insert/0.ts?v=other")), "新剧")
+        }
+        val marked = AdSkipService.prepareAdFreePlayUrl(register(edgeBreaks("episode").first()), "新剧")
+        assertTrue(AdSkipService.reportFalsePositive(marked.corrections.single()))
+        assertEquals(0, library.count())
+        for (text in edgeBreaks("changed")) expectOriginal(register(text), "另一部电影")
+    }
+
+    @Test fun unconfirmed_votes_cannot_skip_the_intro_or_earn_an_extra_vote() = runBlocking {
+        expectOriginal(register(playlist("first")), "第一部")
+        expectOriginal(register(playlist("second")), "第二部")
+        val version = AdFingerprintStore.breaks.version
+        for (text in edgeBreaks("edge")) expectOriginal(register(text), "第三部")
+        assertEquals(version, AdFingerprintStore.breaks.version)
+        assertEquals(4, AdSkipService.prepareAdFreePlayUrl(register(playlist("third")), "第三部").removedSegmentCount)
     }
 
     @Test fun explicit_veto_survives_probe_timeout_and_partial_reviews_never_confirm_a_group() {
