@@ -28,7 +28,8 @@ internal object AdFingerprintStore {
     fun match(signature: AdFingerprint): Boolean = library.match(signature)
     fun forget(samples: List<AdFingerprint>) = library.forget(samples)
     fun remember(signature: AdFingerprint, source: String) = library.remember(signature, source)
-    fun sample(signature: AdFingerprint, source: String) = library.sample(signature, source)
+    fun sample(signature: AdFingerprint, source: String, digest: String? = null) = library.sample(signature, source, digest)
+    fun matchBytes(digest: String, durationMs: Long) = library.matchBytes(digest, durationMs)
     fun rememberSamples(samples: List<AdFingerprintLibrary.Entry>, stillValid: () -> Boolean) {
         if (samples.isNotEmpty()) library.rememberSamples(samples, stillValid)
     }
@@ -41,7 +42,7 @@ internal object AdFingerprintStore {
 
 internal class AdFingerprintLibrary(private val file: File?, private val capacity: Int = 256) {
     @Serializable
-    data class Entry(val signature: AdFingerprint, val sourceHash: Long)
+    data class Entry(val signature: AdFingerprint, val sourceHash: Long, val digest: String? = null)
 
     private val entries = runCatching {
         if (file == null || file.length() !in 1L..256 * 1024L) emptyList()
@@ -76,7 +77,13 @@ internal class AdFingerprintLibrary(private val file: File?, private val capacit
 
     fun remember(signature: AdFingerprint, source: String) = rememberAll(listOf(signature to source))
 
-    fun sample(signature: AdFingerprint, source: String) = Entry(signature, sourceHash(source))
+    // 二进制摘要只附着于已独立确认的三帧指纹。撤销误判和清空时一起删除。
+    @Synchronized
+    fun matchBytes(digest: String, durationMs: Long): AdFingerprint? =
+        entries.firstOrNull { it.digest == digest && it.signature.fitsDuration(durationMs) }?.signature
+
+    fun sample(signature: AdFingerprint, source: String, digest: String? = null) =
+        Entry(signature, sourceHash(source), digest?.takeIf { it.matches(Regex("[0-9a-f]{64}")) })
 
     fun rememberAll(samples: List<Pair<AdFingerprint, String>>, stillValid: () -> Boolean = { true }) =
         rememberSamples(samples.map { (signature, source) -> sample(signature, source) }, stillValid)

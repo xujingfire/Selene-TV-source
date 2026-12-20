@@ -106,6 +106,9 @@ internal class AdRuleLearning(private val library: AdRuleLibrary, private val ca
         segments: List<HlsTimelineSegment>,
         localHits: Set<Int> = emptySet(),
     ): AdReview.Result {
+        // 播放中可能补到新证据，用当前完整判定重算，旧的待抽检状态不能沿用。
+        observations.clear()
+        incomplete.clear()
         for ((index, verdict) in review.verified) {
             if (!verdict) directories[index]?.let(rejected::add)
         }

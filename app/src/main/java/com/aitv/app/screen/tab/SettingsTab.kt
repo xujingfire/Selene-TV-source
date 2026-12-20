@@ -51,6 +51,7 @@ import com.aitv.app.screen.SubscriptionManagerDialog
 import com.aitv.app.server.RemoteControlServer
 import com.aitv.app.service.AiVisionService
 import com.aitv.app.service.AdFingerprintStore
+import com.aitv.app.service.AdReview
 import com.aitv.app.service.AdRuleLibrary
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AppDataService
@@ -209,31 +210,6 @@ fun SettingsTab(
 
     // AI 去广告优选配置
     var purityCheckEnabled by remember { mutableStateOf(AppDataService.isPurityCheckEnabledSync()) }
-    var autoSkipAdEnabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
-    var prefetchAds by remember { mutableStateOf(AppDataService.isAdPrefetchEnabledSync()) }
-    var useFingerprints by remember { mutableStateOf(AppDataService.isAdFingerprintEnabledSync()) }
-    var learnAdRules by remember { mutableStateOf(AppDataService.isAdRuleLearningEnabledSync()) }
-    val learningActive = autoSkipAdEnabled && useFingerprints && learnAdRules
-    var probeHiddenAds by remember { mutableStateOf(AppDataService.isHiddenAdProbeEnabledSync()) }
-    var fingerprintCount by remember { mutableIntStateOf(0) }
-    var breakCount by remember { mutableIntStateOf(0) }
-    var adRules by remember { mutableStateOf<List<AdRuleLibrary.Row>>(emptyList()) }
-    var adLibraryRefresh by remember { mutableIntStateOf(0) }
-    var showAdRules by remember { mutableStateOf(false) }
-    var showClearAdsDialog by remember { mutableStateOf(false) }
-    var clearRulesOnly by remember { mutableStateOf(false) }
-    val adRulesFocus = remember { FocusRequester() }
-    val clearRulesFocus = remember { FocusRequester() }
-    val clearFingerprintsFocus = remember { FocusRequester() }
-    LaunchedEffect(adLibraryRefresh) {
-        val (clips, groups, rules) = withContext(Dispatchers.IO) {
-            val rows = AdFingerprintStore.rules.rows().sortedByDescending { it.state == AdRuleLibrary.State.ACTIVE }
-            Triple(AdFingerprintStore.count(), AdFingerprintStore.breakCount(), rows)
-        }
-        fingerprintCount = clips
-        breakCount = groups
-        adRules = rules
-    }
     var frameWatermarkCheckEnabled by remember { mutableStateOf(AppDataService.isFrameWatermarkCheckEnabledSync()) }
     var aiVisionBaseUrl by remember { mutableStateOf(AppDataService.getAiVisionBaseUrlSync()) }
     var aiVisionApiKey by remember { mutableStateOf(AppDataService.getAiVisionApiKeySync()) }
@@ -443,8 +419,11 @@ fun SettingsTab(
 
                 Spacer(modifier = Modifier.height(18.dp))
 
-                // —— AI 去广告优选 ——
-                SectionLabel("AI 去广告优选")
+                AdSettings(visionConfigured = aiVisionBaseUrl.isNotBlank() && aiVisionApiKey.isNotBlank())
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                SectionLabel("源优选与 AI 接口")
                 SettingRow(
                     label = "源纯净度优选",
                     value = if (purityCheckEnabled) "开启" else "关闭",
@@ -454,70 +433,7 @@ fun SettingsTab(
                         coroutineScope.launch { AppDataService.savePurityCheckEnabled(next) }
                     },
                 )
-                SettingRow(
-                    label = "自动跳过中插广告",
-                    value = if (autoSkipAdEnabled) "开启" else "关闭",
-                    onClick = {
-                        val next = !autoSkipAdEnabled
-                        autoSkipAdEnabled = next
-                        coroutineScope.launch { AppDataService.saveAutoSkipAdEnabled(next) }
-                    },
-                )
-                SettingRow(
-                    label = "下一集广告预分析",
-                    value = if (prefetchAds) "开启" else "关闭",
-                    onClick = {
-                        prefetchAds = !prefetchAds
-                        AppDataService.saveAdPrefetchEnabled(prefetchAds)
-                    },
-                )
-                SettingRow(
-                    label = "本地广告指纹库",
-                    value = if (useFingerprints) "开启 · 已确认 $fingerprintCount 片 · 跨片候选 $breakCount 组" else "关闭",
-                    onClick = {
-                        useFingerprints = !useFingerprints
-                        AppDataService.saveAdFingerprintEnabled(useFingerprints)
-                    },
-                )
-                SettingRow(
-                    label = "广告智能学习",
-                    value = when {
-                        !learnAdRules -> "关闭"
-                        !autoSkipAdEnabled -> "开启 · 需开启自动跳过"
-                        !useFingerprints -> "开启 · 需开启本地广告指纹库"
-                        else -> "开启"
-                    },
-                    onClick = {
-                        learnAdRules = !learnAdRules
-                        AppDataService.saveAdRuleLearningEnabled(learnAdRules)
-                    },
-                )
-                SettingRow(
-                    label = "查看自动规则",
-                    value = if (learningActive) {
-                        "共 ${adRules.size} 条 · 已生效 ${adRules.count { it.state == AdRuleLibrary.State.ACTIVE }} 条"
-                    } else "共 ${adRules.size} 条 · 已暂停",
-                    onClick = {
-                        adLibraryRefresh++
-                        showAdRules = true
-                    },
-                    modifier = Modifier.focusRequester(adRulesFocus),
-                )
-                SettingRow(
-                    label = "隐藏广告抽查",
-                    value = if (probeHiddenAds) "开启" else "关闭",
-                    onClick = {
-                        probeHiddenAds = !probeHiddenAds
-                        AppDataService.saveHiddenAdProbeEnabled(probeHiddenAds)
-                    },
-                )
-                Text(
-                    text = "开启自动跳过后生效。智能学习依赖本地指纹库，遇到正片会停用冲突规则。只在本机保存指纹和摘要，不保存原始片名和网址。" +
-                        "配置 AI 后，复核会向所选接口发送低清截图。预分析、规则抽检和隐藏广告抽查可能增加流量及调用费用。",
-                    fontSize = 12.sp,
-                    color = Color.LightGray,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                )
+                AdHint("源优选单独生效。配置 AI 后，测速时也可能发送低清截图，产生调用费用。")
                 SettingRow(
                     label = "端侧黑边水印检测",
                     value = if (frameWatermarkCheckEnabled) "开启" else "关闭",
@@ -566,24 +482,6 @@ fun SettingsTab(
 
                 // —— 缓存 ——
                 SectionLabel("缓存")
-                SettingRow(
-                    label = "清空自动规则",
-                    accent = RowAccent.Orange,
-                    onClick = {
-                        clearRulesOnly = true
-                        showClearAdsDialog = true
-                    },
-                    modifier = Modifier.focusRequester(clearRulesFocus),
-                )
-                SettingRow(
-                    label = "清空本地广告指纹库",
-                    accent = RowAccent.Orange,
-                    onClick = {
-                        clearRulesOnly = false
-                        showClearAdsDialog = true
-                    },
-                    modifier = Modifier.focusRequester(clearFingerprintsFocus),
-                )
                 SettingRow(
                     label = "清空豆瓣缓存",
                     accent = RowAccent.Orange,
@@ -1018,6 +916,266 @@ fun SettingsTab(
         )
     }
 
+    // 订阅管理弹框
+    SubscriptionManagerDialog(
+        visible = showSubscriptionManagerDialog,
+        onDismiss = { showSubscriptionManagerDialog = false },
+        onClosed = { runCatching { subscriptionManagerFocusRequester.requestFocus() } },
+        onSubscriptionsChanged = { subscriptions = it },
+    )
+
+    // 手动检查更新弹框
+    manualUpdateInfo?.let { info ->
+        com.aitv.app.screen.UpdateDialog(
+            info = info,
+            visible = showManualUpdateDialog,
+            onDismiss = { showManualUpdateDialog = false },
+            onPostpone = {
+                AppDataService.setUpdatePostponedUntilSync(
+                    System.currentTimeMillis() + com.aitv.app.service.UpdateLogic.COOLDOWN_MILLIS,
+                )
+            },
+            onSkip = { AppDataService.setSkippedVersionSync(info.version) },
+        )
+    }
+}
+
+@Composable
+private fun AdSettings(visionConfigured: Boolean) {
+    var enabled by remember { mutableStateOf(AppDataService.isAutoSkipAdEnabledSync()) }
+    var smart by remember { mutableStateOf(AppDataService.isSmartAdBufferEnabledSync()) }
+    var fingerprints by remember { mutableStateOf(AppDataService.isAdFingerprintEnabledSync()) }
+    var vision by remember { mutableStateOf(AppDataService.isAdVisionEnabledSync()) }
+    var playbackVision by remember { mutableStateOf(AppDataService.isPlaybackAdVisionEnabledSync()) }
+    var prefetch by remember { mutableStateOf(AppDataService.isAdPrefetchEnabledSync()) }
+    var advanced by remember { mutableStateOf(false) }
+
+    SectionLabel("AI 去广告优选")
+    SettingRow(
+        label = "智能去广告",
+        value = if (enabled) "开启" else "关闭",
+        onClick = {
+            enabled = !enabled
+            AppDataService.saveAutoSkipAdEnabled(enabled)
+        },
+    )
+    if (enabled) {
+        SettingRow(
+            label = "智能缓冲",
+            value = when {
+                !smart -> "兼容模式"
+                !fingerprints -> "自动 · 仅缓冲"
+                else -> "自动"
+            },
+            onClick = {
+                smart = !smart
+                AppDataService.saveSmartAdBufferEnabled(smart)
+            },
+        )
+        SettingRow(
+            label = "本地指纹学习",
+            value = if (fingerprints) "开启" else "关闭",
+            onClick = {
+                fingerprints = !fingerprints
+                AppDataService.saveAdFingerprintEnabled(fingerprints)
+            },
+        )
+        SettingRow(
+            label = "AI 辅助识别",
+            value = when {
+                !vision -> "关闭"
+                !visionConfigured -> "待配置接口"
+                smart && fingerprints && playbackVision -> "开启 · 含播放中复核"
+                else -> "开启"
+            },
+            onClick = {
+                vision = !vision
+                AppDataService.saveAdVisionEnabled(vision)
+            },
+        )
+        SettingRow(
+            label = "下一集预加载",
+            value = if (prefetch) "开启" else "关闭",
+            onClick = {
+                prefetch = !prefetch
+                AppDataService.saveAdPrefetchEnabled(prefetch)
+            },
+        )
+        AdHint(when {
+            !smart -> "兼容模式只在起播前过滤广告，不使用共享切片缓存。"
+            !fingerprints -> "已开启临时缓冲。开启本地指纹学习后，可在播放中识别并跳过广告。"
+            else -> "支持的点播 M3U8 会在本机临时缓存切片，边播边识别。播放异常时可切换到兼容模式。"
+        })
+        if (vision) {
+            AdHint(when {
+                !visionConfigured -> "可在下方填写 AI 视觉 API 地址和 Key。配置后可发送低清截图辅助识别，可能产生费用。"
+                smart && fingerprints && playbackVision -> "播放中复核、下一集预加载和兼容模式可向 AI 接口发送疑似广告的低清截图，可能产生费用。"
+                else -> "兼容模式和下一集预加载可向 AI 接口发送疑似广告的低清截图，可能产生费用。播放中复核可在高级设置中开启。"
+            })
+        }
+    }
+    // 关闭总开关仍可管理已有数据。展开和收起只改变下方的行，保留当前遥控器焦点。
+    SettingRow(
+        label = "去广告高级设置",
+        value = if (advanced) "收起" else "展开",
+        showDivider = advanced,
+        onClick = { advanced = !advanced },
+    )
+    if (advanced) {
+        var learnRules by remember { mutableStateOf(AppDataService.isAdRuleLearningEnabledSync()) }
+        if (enabled) {
+            if (smart) {
+                BufferOptionRow(
+                    "目标缓冲时长", "秒", AppDataService.smartBufferSecondsOptions,
+                    AppDataService::smartBufferSecondsSync, AppDataService::saveSmartBufferSeconds,
+                )
+                BufferOptionRow(
+                    "单集缓存上限", "MiB", AppDataService.smartBufferMiBOptions,
+                    AppDataService::smartBufferMiBSync, AppDataService::saveSmartBufferMiB,
+                )
+            }
+            val unavailable = when {
+                !smart -> "需使用自动缓冲"
+                !fingerprints -> "需开启本地指纹学习"
+                !vision -> "需开启 AI 辅助识别"
+                !visionConfigured -> "需配置 AI 接口"
+                else -> null
+            }
+            if (unavailable == null) {
+                AdHint("播放中默认在本机识别。开启 AI 复核将发送疑似广告的低清截图，可能产生费用。预热和播放中复核每集合计最多调用 ${AdReview.MAX_CHECKS} 次。")
+            }
+            SettingRow(
+                label = "播放中 AI 复核",
+                value = when {
+                    unavailable != null && playbackVision -> "已暂停 · $unavailable"
+                    unavailable != null -> unavailable
+                    playbackVision -> "开启"
+                    else -> "关闭"
+                },
+                onClick = {
+                    if (unavailable != null && !playbackVision) {
+                        com.aitv.app.ui.MoonToast.show(unavailable)
+                        return@SettingRow
+                    }
+                    playbackVision = !playbackVision
+                    AppDataService.savePlaybackAdVisionEnabled(playbackVision)
+                },
+            )
+            var probe by remember { mutableStateOf(AppDataService.isHiddenAdProbeEnabledSync()) }
+            SettingRow(
+                label = "隐藏广告抽查",
+                value = when {
+                    !probe -> "关闭"
+                    smart && !fingerprints -> "需开启本地指纹学习"
+                    !fingerprints && !(vision && visionConfigured) -> "需本地指纹或 AI"
+                    else -> "开启"
+                },
+                onClick = {
+                    probe = !probe
+                    AppDataService.saveHiddenAdProbeEnabled(probe)
+                },
+            )
+            SettingRow(
+                label = "自动规则学习",
+                value = when {
+                    !learnRules -> "关闭"
+                    !fingerprints -> "需开启本地指纹学习"
+                    else -> "开启"
+                },
+                onClick = {
+                    learnRules = !learnRules
+                    AppDataService.saveAdRuleLearningEnabled(learnRules)
+                },
+            )
+        }
+        AdLibrarySettings(learningActive = enabled && fingerprints && learnRules)
+    }
+}
+
+@Composable
+private fun AdHint(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        color = Color.LightGray,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun BufferOptionRow(
+    label: String,
+    unit: String,
+    options: List<Int>,
+    read: () -> Int,
+    save: (Int) -> Unit,
+) {
+    var choice by remember { mutableIntStateOf(read()) }
+    SettingRow(
+        label = label,
+        value = "$choice $unit",
+        onClick = {
+            choice = options[(options.indexOf(choice) + 1) % options.size]
+            save(choice)
+        },
+    )
+}
+
+@Composable
+private fun AdLibrarySettings(learningActive: Boolean) {
+    val coroutineScope = rememberCoroutineScope()
+    var fingerprintCount by remember { mutableIntStateOf(0) }
+    var breakCount by remember { mutableIntStateOf(0) }
+    var adRules by remember { mutableStateOf<List<AdRuleLibrary.Row>>(emptyList()) }
+    var adLibraryRefresh by remember { mutableIntStateOf(0) }
+    var showAdRules by remember { mutableStateOf(false) }
+    var showClearAdsDialog by remember { mutableStateOf(false) }
+    var clearRulesOnly by remember { mutableStateOf(false) }
+    val adRulesFocus = remember { FocusRequester() }
+    val clearRulesFocus = remember { FocusRequester() }
+    val clearFingerprintsFocus = remember { FocusRequester() }
+    LaunchedEffect(adLibraryRefresh) {
+        val (clips, groups, rules) = withContext(Dispatchers.IO) {
+            val rows = AdFingerprintStore.rules.rows().sortedByDescending { it.state == AdRuleLibrary.State.ACTIVE }
+            Triple(AdFingerprintStore.count(), AdFingerprintStore.breakCount(), rows)
+        }
+        fingerprintCount = clips
+        breakCount = groups
+        adRules = rules
+    }
+
+    SettingRow(
+        label = "查看自动规则",
+        value = if (learningActive) {
+            "共 ${adRules.size} 条 · 已生效 ${adRules.count { it.state == AdRuleLibrary.State.ACTIVE }} 条"
+        } else "共 ${adRules.size} 条 · 已暂停",
+        onClick = {
+            adLibraryRefresh++
+            showAdRules = true
+        },
+        modifier = Modifier.focusRequester(adRulesFocus),
+    )
+    SettingRow(
+        label = "清空自动规则",
+        accent = RowAccent.Orange,
+        onClick = {
+            clearRulesOnly = true
+            showClearAdsDialog = true
+        },
+        modifier = Modifier.focusRequester(clearRulesFocus),
+    )
+    SettingRow(
+        label = "清空本地广告指纹库",
+        value = "已确认 $fingerprintCount 片 · 候选 $breakCount 组",
+        showDivider = false,
+        accent = RowAccent.Orange,
+        onClick = {
+            clearRulesOnly = false
+            showClearAdsDialog = true
+        },
+        modifier = Modifier.focusRequester(clearFingerprintsFocus),
+    )
+
     AnimatedSelectDialog(
         visible = showAdRules,
         onDismiss = { showAdRules = false },
@@ -1054,31 +1212,7 @@ fun SettingsTab(
             focusConfirm = false,
         )
     }
-
-    // 订阅管理弹框
-    SubscriptionManagerDialog(
-        visible = showSubscriptionManagerDialog,
-        onDismiss = { showSubscriptionManagerDialog = false },
-        onClosed = { runCatching { subscriptionManagerFocusRequester.requestFocus() } },
-        onSubscriptionsChanged = { subscriptions = it },
-    )
-
-    // 手动检查更新弹框
-    manualUpdateInfo?.let { info ->
-        com.aitv.app.screen.UpdateDialog(
-            info = info,
-            visible = showManualUpdateDialog,
-            onDismiss = { showManualUpdateDialog = false },
-            onPostpone = {
-                AppDataService.setUpdatePostponedUntilSync(
-                    System.currentTimeMillis() + com.aitv.app.service.UpdateLogic.COOLDOWN_MILLIS,
-                )
-            },
-            onSkip = { AppDataService.setSkippedVersionSync(info.version) },
-        )
-    }
 }
-
 
 @Composable
 private fun AdRuleDialogContent(
@@ -1120,7 +1254,7 @@ private fun AdRuleDialogContent(
             text = if (learningActive) {
                 "在 ${AdRuleLibrary.VERIFYING_WORKS} 部影片中出现后进入待验证。至少在 ${AdRuleLibrary.ACTIVE_WORKS} 部影片中" +
                     "独立确认 ${AdRuleLibrary.ACTIVE_CONFIRMATIONS} 段不同的插播才会生效。识别到正片或收到误删反馈会停用相关规则。"
-            } else "学习和应用规则已暂停。请同时开启自动跳过中插广告、本地广告指纹库和广告智能学习。",
+            } else "学习和应用规则已暂停。请同时开启智能去广告、本地指纹学习和自动规则学习。",
             fontSize = 13.sp,
             color = Color.LightGray,
         )
@@ -1152,7 +1286,7 @@ private fun AdRuleDialogContent(
             }
         }
         Text(
-            "学习记录仅保存在本机，${AdRuleLibrary.TTL_DAYS} 天后过期。可在「缓存」中清空规则及纠错记录。",
+            "学习记录仅保存在本机，${AdRuleLibrary.TTL_DAYS} 天后过期。可在「去广告高级设置」中清空规则及纠错记录。",
             fontSize = 12.sp,
             color = Color.LightGray,
         )

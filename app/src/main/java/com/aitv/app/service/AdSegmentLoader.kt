@@ -9,9 +9,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.ConcurrentHashMap
 
-/** 每次复核独立使用。并发请求相同密钥只下载一次，不缓存分片、失败结果或跨清单复用。 */
-internal class AdSegmentLoader(private val client: OkHttpClient, private val maxBytes: Int) {
-    class Data(val bytes: ByteArray, val key: ByteArray?)
+/** 同一清单内合并密钥请求。智能模式与播放器共享切片，后台抽帧只读已经下载的完整文件。 */
+internal class AdSegmentLoader(
+    private val client: OkHttpClient,
+    private val maxBytes: Int,
+    private val cache: SmartSegmentCache? = null,
+) {
+    class Data(val bytes: ByteArray, val key: ByteArray?, val digest: String? = null)
 
     private class KeySlot {
         val lock = Mutex()
@@ -25,15 +29,15 @@ internal class AdSegmentLoader(private val client: OkHttpClient, private val max
     suspend fun load(segment: HlsTimelineSegment, trace: (String) -> Unit): Data? {
         if (segment.keyMethod == HlsDecryptor.Method.UNSUPPORTED) return null
         if (segment.keyMethod == HlsDecryptor.Method.NONE) {
-            return fetch(segment.url, trace)?.let { Data(it, null) }
+            return fetchSegment(segment.url, trace)
         }
         val uri = segment.keyUri ?: return null
         // 任一路先失败就取消另一路，避免已知 404 或超限后还要等慢密钥。
         return try {
             coroutineScope {
-                val clip = async { fetch(segment.url, trace) ?: throw MissingPart() }
+                val clip = async { fetchSegment(segment.url, trace) ?: throw MissingPart() }
                 val key = loadKey(uri, trace) ?: throw MissingPart()
-                Data(clip.await(), key)
+                clip.await().let { Data(it.bytes, key, it.digest) }
             }
         } catch (_: MissingPart) {
             null
@@ -53,6 +57,21 @@ internal class AdSegmentLoader(private val client: OkHttpClient, private val max
                 if (slot.bytes == null) keys.remove(uri, slot)
             }
             slot.bytes
+        }
+    }
+
+    private suspend fun fetchSegment(url: String, trace: (String) -> Unit): Data? {
+        if (cache == null) return fetch(url, trace)?.let { Data(it, null) }
+        val start = System.nanoTime()
+        // 智能模式只有预取和播放请求可以发起下载。文件已被淘汰就放弃本次抽帧。
+        val hit = cache.cached(url)
+        return hit?.use {
+            trace("stage=shared_segment tookMs=${adElapsedMs(start)} bytes=${it.size} limit=$maxBytes")
+            if (it.size !in 1L..maxBytes.toLong()) return@use null
+            val bytes = ByteArray(it.size.toInt())
+            java.io.DataInputStream(it.input).readFully(bytes)
+            // 复核期间同一地址可能已经被淘汰和重新下载，只采用实际抽帧文件的摘要。
+            Data(bytes, null, it.digest)
         }
     }
 

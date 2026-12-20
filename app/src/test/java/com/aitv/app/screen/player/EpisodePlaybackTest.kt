@@ -1,9 +1,12 @@
 package com.aitv.app.screen.player
 
+import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipFailure
+import com.aitv.app.service.AdTimeRange
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.HlsTimelineSegment
 import com.aitv.app.service.PreparedPlayUrl
+import com.aitv.app.service.SmartAdSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
@@ -13,9 +16,35 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EpisodePlaybackTest {
+    private class Smart(private val warm: suspend () -> Unit = {}) : SmartAdSession {
+        override var corrections = emptyList<AdCorrection>()
+        override var failed = false
+        var warmedAt = -1L
+        var closes = 0
+        var updates = 0
+        var position = -1L
+        var active = false
+        var result: AdTimeRange? = null
+
+        override suspend fun warmUp(startMs: Long) {
+            warmedAt = startMs
+            warm()
+        }
+
+        override fun update(positionMs: Long, playing: Boolean, buffering: Boolean, speed: Float): AdTimeRange? {
+            updates++
+            position = positionMs
+            active = playing || buffering
+            return result
+        }
+
+        override fun close() { closes++ }
+    }
+
     private val key = EpisodeKey("source+id", 3)
     private val original = PlayProgress.buildPlayUrl("https://example.test/episode.m3u8", "https://proxy.test/?u=")
     private val filtered = PreparedPlayUrl(
@@ -123,5 +152,136 @@ class EpisodePlaybackTest {
         }
         old.cancelAndJoin()
         assertFalse(started)
+    }
+
+    @Test fun smart_proxy_without_static_cuts_can_restore_once_without_zero_ad_notice() = runBlocking {
+        val smart = Smart()
+        val loaded = EpisodePlayback.prepare(key, original, 34_000, false) {
+            PreparedPlayUrl(filtered.playUrl, smart = smart)
+        }
+        assertEquals(34_000L, smart.warmedAt)
+        assertTrue(loaded.canRestore)
+        assertNull(loaded.filterMessage)
+        val restored = loaded.restoreOriginal(46_000, true)!!
+        assertEquals(original, restored.prepared.playUrl)
+        assertEquals(46_000L, restored.startMs)
+        assertFalse(restored.canRestore)
+        loaded.close()
+        assertEquals(1, smart.closes)
+        assertNull(loaded.updateSmart(46_000, true, false, 1f))
+        assertEquals(0, smart.updates)
+    }
+
+    @Test fun warmup_failure_restores_original_time_after_same_or_cross_source_resume() = runBlocking {
+        for (fromOther in listOf(false, true)) {
+            val smart = if (fromOther) Smart { error("cache unavailable") } else Smart().apply { failed = true }
+            val loaded = EpisodePlayback.prepare(key, original, if (fromOther) 16_000 else 26_000, fromOther) {
+                filtered.copy(smart = smart)
+            }
+            assertEquals(16_000L, smart.warmedAt)
+            assertEquals(26_000L, loaded.startMs)
+            assertEquals(original, loaded.prepared.playUrl)
+            assertEquals(1, smart.closes)
+            assertFalse(loaded.canRestore)
+        }
+    }
+
+    @Test fun cancelled_warmup_is_closed_even_if_a_dependency_swallows_cancellation() = runBlocking {
+        val smart = Smart {
+            try { awaitCancellation() } catch (_: CancellationException) { }
+        }
+        var started = false
+        val old = launch(start = CoroutineStart.UNDISPATCHED) {
+            EpisodePlayback.prepare(key, original, 26_000, false) { filtered.copy(smart = smart) }
+            started = true
+        }
+        old.cancelAndJoin()
+        assertFalse(started)
+        assertEquals(16_000L, smart.warmedAt)
+        assertEquals(1, smart.closes)
+    }
+
+    @Test fun deferred_mpv_load_uses_latest_intent_without_resuming_old_file() {
+        val playing = mutableListOf<Boolean>()
+        val loads = mutableListOf<Boolean>()
+        val request = MpvPlaybackRequest { playing += it }
+        request.defer(false) { loads += it }
+        request.request(true)
+        request.attach()
+        request.attach()
+        assertEquals(listOf(true), loads)
+        assertTrue(playing.isEmpty())
+        request.request(false)
+        assertEquals(listOf(false), playing)
+
+        request.defer(true) { error("旧源不能起播") }
+        request.defer(true) { loads += it }
+        request.request(false)
+        request.attach()
+        assertEquals(listOf(true, false), loads)
+        request.defer(false) { loads += it }
+        request.toggle(isPlaying = true)
+        request.attach()
+        assertEquals(listOf(true, false, true), loads)
+    }
+
+    @Test fun slow_seek_never_uses_stale_position_until_latest_seek_lands() = runBlocking {
+        val smart = Smart()
+        val loaded = EpisodePlayback.prepare(key, original, 0, false) { filtered.copy(smart = smart) }
+        smart.result = AdTimeRange(30_000, 37_000, "广告")
+        loaded.onManualSeek(9_000, 1f, fromMs = 31_000, nowMs = 1_000)
+        loaded.onManualSeek(19_000, 1f, fromMs = 31_000, nowMs = 1_300)
+        assertEquals(19_000L, smart.position)
+        assertFalse(smart.active)
+        assertNull(loaded.updateSmart(31_000, true, false, 1f, nowMs = 1_600))
+        assertNull(loaded.updateSmart(31_000, true, false, 1f, nowMs = 1_900))
+        assertNull(loaded.updateSmart(31_000, true, false, 1f, nowMs = 3_600))
+        assertNull(loaded.updateSmart(31_000, true, false, 1f, nowMs = 6_000))
+        assertEquals(2, smart.updates)
+        smart.result = AdTimeRange(19_000, 25_000, "广告")
+        assertNull(loaded.updateSmart(19_000, false, false, 1f, nowMs = 6_250))
+        assertFalse(smart.active)
+        assertNull(loaded.updateSmart(19_000, true, true, 1f, nowMs = 6_500))
+        assertTrue(smart.active)
+        assertEquals(40_000L, loaded.contentPositionMs(40_000))
+        assertEquals(smart.result, loaded.updateSmart(19_000, true, false, 1f, nowMs = 6_750))
+    }
+
+    @Test fun seek_to_imprecise_keyframe_can_resume_when_position_advances() = runBlocking {
+        val smart = Smart()
+        val loaded = EpisodePlayback.prepare(key, original, 0, false) { filtered.copy(smart = smart) }
+        loaded.onManualSeek(32_000, 1f, fromMs = 31_000, nowMs = 1_000)
+        assertNull(loaded.updateSmart(31_000, true, false, 1f, nowMs = 1_750))
+        assertNull(loaded.updateSmart(28_000, true, false, 1f, nowMs = 3_500))
+        assertEquals(1, smart.updates)
+        loaded.updateSmart(28_250, true, false, 1f, nowMs = 3_750)
+        assertEquals(28_250L, smart.position)
+        assertTrue(smart.active)
+    }
+
+    @Test fun smart_failure_during_seek_falls_back_to_users_target_in_original_time() = runBlocking {
+        val loaded = EpisodePlayback.prepare(key, original, 0, false) { filtered.copy(smart = Smart()) }
+        loaded.onManualSeek(19_000, 1f, fromMs = 31_000, nowMs = 1_000)
+        assertEquals(29_000L, loaded.restoreOriginal(31_000, true)!!.startMs)
+    }
+
+    @Test fun smart_seeks_change_net_progress_only_and_are_reversible_independently_of_static_cuts() = runBlocking {
+        fun correction(start: Long, end: Long) = AdCorrection(start, end, emptySet(), emptySet(), emptyList(), 0)
+        val first = correction(10_000, 20_000)
+        val second = correction(40_000, 47_000)
+        val smart = Smart()
+        val loaded = EpisodePlayback.prepare(key, original, 26_000, false) {
+            filtered.copy(smart = smart, corrections = listOf(first))
+        }
+        smart.result = AdTimeRange(30_000, 37_000, "广告")
+        smart.corrections = listOf(second, second)
+        repeat(2) { assertEquals(37_000L, loaded.updateSmart(31_000, true, false, 1.5f)!!.endMs) }
+        assertEquals(listOf(first, second), loaded.corrections)
+        assertEquals(OriginalProgress(50_000, 100_000), loaded.originalProgress(key, true, 40_000, 90_000, 0))
+        assertEquals(33_000L, loaded.contentPositionMs(40_000))
+        val corrected = loaded.contentTimeline.restore(second.startMs, second.endMs)
+        assertEquals(40_000L, corrected.toFilteredMs(50_000L))
+        assertEquals(40_000L, loaded.restoreOriginal(40_000, true, second.startMs)!!.startMs)
+        assertEquals(1, smart.closes)
     }
 }

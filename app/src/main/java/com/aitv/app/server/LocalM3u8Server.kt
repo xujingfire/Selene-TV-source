@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 仅供本机播放器（ExoPlayer / MPV）读取「已剔除广告切片的 m3u8」的轻量回环 HTTP 服务。
- * 严格绑定 127.0.0.1 随机空闲端口，仅提供已注册的内存播放列表，不暴露到局域网，不代理任何视频切片流量。
+ * 仅供本机播放器（ExoPlayer / MPV）读取已注册的清单和智能缓冲会话中的切片。
+ * 严格绑定 127.0.0.1 随机空闲端口，客户端不能指定上游地址。
  */
 object LocalM3u8Server {
     private const val TAG = "LocalM3u8Server"
@@ -41,6 +41,26 @@ object LocalM3u8Server {
 
     @Volatile
     private var port: Int = 0
+
+    // 播放中的会话由播放器主动关闭，不能被下一集预分析的清单挤出。
+    private val sessions = mutableMapOf<String, SmartHlsProxy>()
+
+    internal fun registerSession(create: (String) -> SmartHlsProxy?): SmartHlsProxy? {
+        val socket = synchronized(lock) {
+            if (!ensureStarted()) return null
+            serverSocket ?: return null
+        }
+        val session = create("http://127.0.0.1:${socket.localPort}") ?: return null
+        synchronized(lock) {
+            if (serverSocket !== socket) return null
+            sessions[session.path] = session
+        }
+        return session
+    }
+
+    internal fun unregister(session: SmartHlsProxy) = synchronized(lock) {
+        if (sessions[session.path] === session) sessions.remove(session.path)
+    }
 
     private val entries = object : LinkedHashMap<String, ByteArray>(MAX_ENTRIES, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
@@ -67,7 +87,8 @@ object LocalM3u8Server {
         val prefix = "http://127.0.0.1:$port"
         if (!url.startsWith(prefix)) return false
         val path = url.removePrefix(prefix).substringBefore('?')
-        return synchronized(entryLock) { entries.containsKey(path) }
+        return synchronized(entryLock) { entries.containsKey(path) } ||
+            synchronized(lock) { sessions[path.substringBeforeLast('/')]?.playUrl == prefix + path }
     }
 
     fun isRunning(): Boolean {
@@ -76,7 +97,7 @@ object LocalM3u8Server {
     }
 
     fun stop() {
-        synchronized(lock) {
+        val active = synchronized(lock) {
             runCatching { serverSocket?.close() }
             serverSocket = null
             acceptThread?.interrupt()
@@ -84,10 +105,10 @@ object LocalM3u8Server {
             workerPool?.shutdownNow()
             workerPool = null
             port = 0
+            synchronized(entryLock) { entries.clear() }
+            sessions.values.toList().also { sessions.clear() }
         }
-        synchronized(entryLock) {
-            entries.clear()
-        }
+        active.forEach { it.close() }
     }
 
     private fun ensureStarted(): Boolean {
@@ -144,47 +165,46 @@ object LocalM3u8Server {
         }
     }
 
-    private fun handleClient(client: Socket) {
-        client.use { socket ->
-            try {
-                socket.soTimeout = SOCKET_TIMEOUT_MS
-                val input = BufferedInputStream(socket.getInputStream())
-                val output = socket.getOutputStream()
-                val headerBytes = readHeaderBytes(input) ?: return
-                if (headerBytes.isEmpty()) return
-
-                val firstLine = String(headerBytes, Charsets.ISO_8859_1)
-                    .lineSequence()
-                    .firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-                val parts = firstLine.split(" ").filter { it.isNotEmpty() }
-                if (parts.size < 2) {
-                    writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", ByteArray(0))
-                    return
-                }
-                val method = parts[0].uppercase(Locale.US)
-                val path = parts[1].substringBefore('?')
-                if (method != "GET" && method != "HEAD") {
-                    writeResponse(output, 405, "Method Not Allowed", "text/plain; charset=utf-8", ByteArray(0))
-                    return
-                }
-                val body = synchronized(entryLock) { entries[path] }
-                if (body == null) {
-                    writeResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "Not Found".toByteArray(Charsets.UTF_8), headOnly = method == "HEAD")
-                    return
-                }
-                writeResponse(
-                    output = output,
-                    statusCode = 200,
-                    reason = "OK",
-                    contentType = "application/vnd.apple.mpegurl; charset=utf-8",
-                    body = body,
-                    headOnly = method == "HEAD",
-                )
-            } catch (_: Throwable) {
-                // 客户端主动断开或超时，忽略
+    private fun handleClient(socket: Socket) {
+        var transferred = false
+        try {
+            socket.soTimeout = SOCKET_TIMEOUT_MS
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = socket.getOutputStream()
+            val headerBytes = readHeaderBytes(input) ?: return
+            if (headerBytes.isEmpty()) return
+            val headers = String(headerBytes, Charsets.ISO_8859_1).lineSequence()
+            val parts = headers.first().trim().split(" ").filter { it.isNotEmpty() }
+            if (parts.size < 2) {
+                writeResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", ByteArray(0))
+                return
             }
+            val method = parts[0].uppercase(Locale.US)
+            val path = parts[1].substringBefore('?')
+            if (method != "GET" && method != "HEAD") {
+                writeResponse(output, 405, "Method Not Allowed", "text/plain; charset=utf-8", ByteArray(0))
+                return
+            }
+            val session = synchronized(lock) { sessions[path.substringBeforeLast('/')] }
+            if (session != null) {
+                val ranges = headers.drop(1)
+                    .filter { it.startsWith("Range:", ignoreCase = true) }
+                    .map { it.substringAfter(':').trim() }.toList()
+                val range = if (ranges.isEmpty()) null else ranges.joinToString(",")
+                // 下载和回写由会话接管，避免占住清单服务的两个线程。
+                transferred = session.dispatch(socket, path.substringAfterLast('/'), method == "HEAD", range)
+                if (transferred) return
+            }
+            val body = synchronized(entryLock) { entries[path] }
+            if (body == null) {
+                writeResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "Not Found".toByteArray(), method == "HEAD")
+                return
+            }
+            writeResponse(output, 200, "OK", "application/vnd.apple.mpegurl; charset=utf-8", body, method == "HEAD")
+        } catch (_: Exception) {
+            // 客户端主动断开或超时，忽略
+        } finally {
+            if (!transferred) runCatching { socket.close() }
         }
     }
 

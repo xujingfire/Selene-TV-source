@@ -25,6 +25,16 @@ class AdTimeline private constructor(private val cuts: List<Cut>) {
         return position
     }
 
+    /** 拖回重播时，同一段或重叠的跳过区间只扣一次。输入坐标为原片时间。 */
+    internal fun withCut(startMs: Long, endMs: Long): AdTimeline {
+        if (startMs < 0 || startMs >= endMs) return this
+        val merged = mutableListOf<Cut>()
+        for (cut in (cuts + Cut(startMs, endMs)).sortedBy { it.startMs }) {
+            merged.appendCut(cut.startMs, cut.endMs)
+        }
+        return AdTimeline(merged)
+    }
+
     /** 纠错后换源与保存净进度时计入这段正片，保留相邻已合并的其他剪辑点。 */
     internal fun restore(startMs: Long, endMs: Long): AdTimeline {
         if (startMs >= endMs) return this
@@ -41,18 +51,22 @@ class AdTimeline private constructor(private val cuts: List<Cut>) {
     }
 
     companion object {
+        private fun MutableList<Cut>.appendCut(startMs: Long, endMs: Long) {
+            val last = lastOrNull()
+            if (last != null && last.endMs >= startMs) {
+                this[lastIndex] = Cut(last.startMs, maxOf(last.endMs, endMs))
+            } else {
+                add(Cut(startMs, endMs))
+            }
+        }
+
         /** 只保留按时间合并的区间，避免缓存分片地址、签名和密钥。 */
         fun fromRemoved(segments: List<HlsTimelineSegment>, removed: Set<Int>): AdTimeline {
             if (removed.isEmpty()) return AdTimeline()
             val cuts = mutableListOf<Cut>()
             for (seg in segments) {
                 if (seg.index !in removed || seg.endMs <= seg.startMs) continue
-                val last = cuts.lastOrNull()
-                if (last != null && last.endMs == seg.startMs) {
-                    cuts[cuts.lastIndex] = Cut(last.startMs, seg.endMs)
-                } else {
-                    cuts.add(Cut(seg.startMs, seg.endMs))
-                }
+                cuts.appendCut(seg.startMs, seg.endMs)
             }
             return AdTimeline(cuts)
         }

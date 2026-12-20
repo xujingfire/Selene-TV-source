@@ -804,6 +804,18 @@ object HlsAdAnalyzer {
         )
     }
 
+    /** 即使没有预删，转到本机播放的清单也要按源清单地址解析相对分片和密钥。 */
+    internal fun absolutePlaylist(text: String, baseUrl: String): String =
+        text.lineSequence().map { raw ->
+            val line = raw.trim().removePrefix("\uFEFF")
+            when {
+                line.startsWith("#EXT-X-KEY:", true) || line.startsWith("#EXT-X-MAP:", true) ->
+                    rewriteTagUri(line, baseUrl)
+                line.isEmpty() || line.startsWith('#') -> line
+                else -> resolveUrl(line, baseUrl)
+            }
+        }.joinToString("\n")
+
     private fun rewriteTagUri(tagLine: String, baseUrl: String): String {
         val regex = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
         return regex.replace(tagLine) { match ->

@@ -297,8 +297,10 @@ object FrameWatermarkDetector {
         }
     }
 
-    internal fun newAdSegmentLoader(lowRam: Boolean) =
-        AdSegmentLoader(segmentClient, (if (lowRam) 2 else 4) * SEGMENT_FRAME_BYTE_BUDGET)
+    internal fun newAdSegmentLoader(
+        lowRam: Boolean,
+        cache: SmartSegmentCache? = null,
+    ) = AdSegmentLoader(segmentClient, (if (lowRam) 2 else 4) * SEGMENT_FRAME_BYTE_BUDGET, cache)
 
     /** 下载完整分片后才占用解码器。回调只生成指纹和待发送的图片，返回前回收三帧。 */
     internal suspend fun <T> sampleAdSegment(
@@ -306,6 +308,7 @@ object FrameWatermarkDetector {
         loader: AdSegmentLoader,
         lowRam: Boolean,
         trace: (String) -> Unit,
+        expectedDigest: String?,
         process: (List<Bitmap>, ByteArray) -> T?,
     ): T? {
         val durationMs = segment.endMs - segment.startMs
@@ -314,6 +317,7 @@ object FrameWatermarkDetector {
             return null
         }
         val data = loader.load(segment, trace) ?: return null
+        if (expectedDigest != null && data.digest != expectedDigest) return null
         return withDecoder(lowRam, trace) {
             currentCoroutineContext().ensureActive()
             val plain = if (data.key == null) data.bytes else adStep("decrypt", trace) {

@@ -1,11 +1,14 @@
 package com.aitv.app.screen.player
 
+import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipFailure
+import com.aitv.app.service.AdTimeRange
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.PreparedPlayUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.math.abs
 
 internal data class EpisodeKey(val sourceKey: String, val index: Int)
 
@@ -22,15 +25,78 @@ internal class EpisodePlayback private constructor(
     val startMs: Long,
     private val originalStartMs: Long,
 ) {
-    val canRestore = prepared.removedSegmentCount > 0 && prepared.playUrl != originalUrl
+    val canRestore = prepared.playUrl != originalUrl && (prepared.removedSegmentCount > 0 || prepared.smart != null)
+    private var closed = false
+    private var pendingSeek: PendingSeek? = null
+
+    private class PendingSeek(val fromMs: Long, val targetMs: Long, val sentAtMs: Long) {
+        private var lastMs: Long? = null
+
+        fun settled(positionMs: Long, playing: Boolean, nowMs: Long): Boolean {
+            val elapsed = nowMs - sentAtMs
+            if (elapsed < 500) return false
+            // 小幅拖动也不能把原位置误当成落点。MPV 回报 time-pos 可能比命令晚数秒。
+            if (abs(positionMs - targetMs) <= minOf(1_500L, abs(fromMs - targetMs) / 2)) return true
+            // 遇到关键帧偏差或内核拒绝 seek，等进度确实重新前进后再恢复检测。
+            val previous = lastMs
+            lastMs = positionMs.takeIf { elapsed >= 2_000 && playing }
+            return playing && previous != null && positionMs - previous in 1L..1_500L
+        }
+    }
+
+    // 播放中 seek 跳过的区间仍占播放器时长，只有换源净进度需要扣除它们。
+    var contentTimeline = prepared.timeline
+        private set
+
+    fun contentPositionMs(positionMs: Long) = contentTimeline.toFilteredMs(prepared.timeline.toOriginalMs(positionMs))
+
+    val corrections: List<AdCorrection>
+        get() {
+            val skipped = prepared.smart?.corrections.orEmpty()
+            if (skipped.isEmpty()) return prepared.corrections
+            return (prepared.corrections + skipped).distinctBy { it.startMs to it.endMs }.sortedBy { it.startMs }
+        }
 
     val filterMessage: String?
         get() {
             prepared.failure?.let { return it.message }
-            if (!canRestore) return null
+            if (!canRestore || prepared.removedSegmentCount == 0) return null
             val sec = ((prepared.removedDurationMs + 500L) / 1000L).coerceAtLeast(1L)
             return "已过滤 ${prepared.removedRangeCount} 段疑似广告（${sec} 秒）· 按 ↓ 打开菜单可恢复原片"
         }
+
+    /** 遥控器连按时先撤销旧位置的预取，给异步返回位置的内核留出落点更新时间。 */
+    fun onManualSeek(targetMs: Long, speed: Float, fromMs: Long, nowMs: Long = System.nanoTime() / 1_000_000) {
+        val smart = prepared.smart ?: return
+        if (closed) return
+        pendingSeek = PendingSeek(fromMs, targetMs, nowMs)
+        smart.update(targetMs, false, false, speed)
+    }
+
+    fun updateSmart(
+        positionMs: Long, playing: Boolean, buffering: Boolean, speed: Float,
+        nowMs: Long = System.nanoTime() / 1_000_000,
+    ): AdTimeRange? {
+        val smart = prepared.smart ?: return null
+        if (closed) return null
+        val seek = pendingSeek
+        if (seek != null) {
+            if (!seek.settled(positionMs, playing && !buffering, nowMs)) return null
+            pendingSeek = null
+        }
+        val range = smart.update(positionMs, playing, buffering, speed) ?: return null
+        if (!playing || buffering || range.endMs <= positionMs) return null
+        contentTimeline = contentTimeline.withCut(
+            prepared.timeline.toOriginalMs(range.startMs), prepared.timeline.toOriginalMs(range.endMs),
+        )
+        return range
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        prepared.smart?.close()
+    }
 
     /** 原片总长来自后端实际时长与已剪时长之和；详情页提供的历史总长已经是原片时长。 */
     fun originalProgress(
@@ -50,7 +116,9 @@ internal class EpisodePlayback private constructor(
     /** 纠错回看使用原片时刻，避免接缝映射跳过该段。首帧前报错沿用指定的续播点。 */
     fun restoreOriginal(positionMs: Long, hasStarted: Boolean, replayStartMs: Long? = null): EpisodePlayback? {
         if (!canRestore) return null
-        val resumeMs = replayStartMs ?: if (hasStarted) prepared.timeline.toOriginalMs(positionMs) else originalStartMs
+        val resumeMs = replayStartMs ?: pendingSeek?.let { prepared.timeline.toOriginalMs(it.targetMs) }
+            ?: if (hasStarted) prepared.timeline.toOriginalMs(positionMs) else originalStartMs
+        close()
         return EpisodePlayback(key, originalUrl, PreparedPlayUrl(originalUrl), resumeMs, resumeMs)
     }
 
@@ -76,18 +144,32 @@ internal class EpisodePlayback private constructor(
             } catch (_: Exception) {
                 PreparedPlayUrl(originalUrl, failure = AdSkipFailure.INTERNAL)
             } ?: PreparedPlayUrl(originalUrl)
-            // 即使下游的阻塞调用吞掉取消信号，也不能让旧集覆盖新集。
-            currentCoroutineContext().ensureActive()
             val start = startMs.coerceAtLeast(0)
             // 旧版按过滤后的秒数保存进度。仅当历史总时长与当前过滤版相符时复用净进度。
             val oldFilteredRecord = start > 0 && recordedDurationMs > 0 && prepared.removedDurationMs >= 2_000 &&
                 kotlin.math.abs(prepared.originalDurationMs - prepared.removedDurationMs - recordedDurationMs) < 1_000
             val contentTime = fromAnotherSource || oldFilteredRecord
-            return EpisodePlayback(
+            val loaded = EpisodePlayback(
                 key, originalUrl, prepared,
                 startMs = if (contentTime) start else prepared.timeline.toFilteredMs(start),
                 originalStartMs = if (contentTime) prepared.timeline.toOriginalMs(start) else start,
             )
+            // 先按过滤后的实际起点预热。切集取消时由本次准备释放尚未交给播放器的会话。
+            try {
+                currentCoroutineContext().ensureActive()
+                prepared.smart?.warmUp(loaded.startMs)
+                currentCoroutineContext().ensureActive()
+                if (prepared.smart?.failed != true) return loaded
+            } catch (e: CancellationException) {
+                loaded.close()
+                throw e
+            } catch (_: Exception) {
+                // 预热异常和代理明确失败都回到原 URL 的原片时间。
+            }
+            loaded.close()
+            currentCoroutineContext().ensureActive()
+            val fallback = PreparedPlayUrl(originalUrl, failure = AdSkipFailure.LOCAL_SERVER)
+            return EpisodePlayback(key, originalUrl, fallback, loaded.originalStartMs, loaded.originalStartMs)
         }
     }
 }

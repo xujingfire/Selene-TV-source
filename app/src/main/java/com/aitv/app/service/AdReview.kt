@@ -64,25 +64,20 @@ internal object AdReview {
         priority: Set<Int> = emptySet(),
         check: suspend (Int) -> Boolean? = { null },
     ): Result {
-        val candidates = mutableMapOf<Int, AdTimeRange>()
-        var canReuse = timeoutMs > 0 && ranges.size > 1
-        for (range in ranges) {
-            if (range.startSegmentIndex !in segments.indices ||
-                range.endSegmentIndex !in range.startSegmentIndex..segments.lastIndex) {
-                canReuse = false
-                continue
-            }
-            for (index in range.startSegmentIndex..range.endSegmentIndex) {
-                if (candidates.put(index, range) != null) canReuse = false
-            }
+        val decision = AdDecision(segments, ranges)
+        if (timeoutMs <= 0) {
+            val removed = decision.preflight(emptyMap())
+            return Result(removed.orEmpty(), null, exceedsLimit = removed == null)
         }
+        val candidates = decision.candidates
+        val canReuse = ranges.size > 1 && decision.disjoint
         val sources = if (canReuse) copySources(segments, ranges) else emptyMap()
         val verified = ConcurrentHashMap<Int, Boolean>()
         val anchors = probes.asSequence().filter { it in segments.indices && it !in candidates }
             .distinct().take(MAX_PROBES).toList()
         // 完整重复插播已由本地规则确认。保留它们在候选表中，避免隐藏抽查再次命中。
         val targets = candidates.entries
-            .filter { it.key !in sources && !it.value.repeatedInsert && it.value.confidence != AdConfidence.LOW }
+            .filter { it.key !in sources && !it.value.repeatedInsert && it.key !in decision.protected }
             .sortedWith(compareBy({ it.key !in priority }, { it.value.confidence != AdConfidence.MEDIUM }))
             .take(MAX_CHECKS).map { it.key }
         val gate = Semaphore(concurrency)
@@ -121,7 +116,7 @@ internal object AdReview {
         // 先处理清单里真正可疑的切片。抽查和邻片扩展只能用总时限内的剩余时间，
         // 避免可选抽查占用候选名额，或在候选已全部判否后触发原片回退提示。
         var stage = Timeout.CANDIDATES
-        val complete = timeoutMs <= 0 || withTimeoutOrNull(timeoutMs) {
+        val complete = withTimeoutOrNull(timeoutMs) {
             if (targets.isNotEmpty()) review(targets)
             stage = Timeout.PROBES
             if (anchors.isEmpty() || attempted.size >= MAX_CHECKS) return@withTimeoutOrNull true
@@ -133,25 +128,7 @@ internal object AdReview {
 
         // 同一组的对应位置共用判定，包括否决。后续跨片学习也必须看到原始复核的否决。
         for ((index, source) in sources) verified[source]?.let { verified[index] = it }
-        val removed = mutableSetOf<Int>()
-        for ((i, range) in candidates) {
-            when (range.confidence) {
-                AdConfidence.HIGH -> if (verified[i] != false) removed += i
-                AdConfidence.MEDIUM -> if (verified[i] == true) removed += i
-                AdConfidence.LOW -> Unit
-            }
-        }
-        // 无结构证据至少需要两片连续命中，单个植入镜头/品牌特写不触发删除。
-        fun hiddenHit(i: Int) = i !in candidates && verified[i] == true
-        for (i in verified.keys) {
-            if (hiddenHit(i) && (hiddenHit(i - 1) || hiddenHit(i + 1))) removed += i
-        }
-
-        // 多条规则一起命中时再检查总量，避免整集被拆成许多小段后大面积误删。
-        val duration = segments.lastOrNull()?.endMs ?: 0L
-        val removedMs = removed.sumOf { segments[it].endMs - segments[it].startMs }
-        val exceedsLimit = removed.isNotEmpty() && (removedMs <= 0L || removedMs > duration / 5 || removedMs > 180_000L)
-        if (exceedsLimit) removed.clear()
-        return Result(removed, if (complete) null else stage, verified, exceedsLimit, sources)
+        val removed = decision.preflight(verified)
+        return Result(removed.orEmpty(), if (complete) null else stage, verified, removed == null, sources)
     }
 }

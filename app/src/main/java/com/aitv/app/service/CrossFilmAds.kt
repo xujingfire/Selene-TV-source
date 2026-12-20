@@ -20,6 +20,8 @@ internal class CrossFilmAds(private val title: String, private val library: AdBr
     private var version = library.version
     private var expiresAt = Long.MAX_VALUE
     val hits get() = matches.count { it.reused }
+    // 播放中只对前后恢复同一密钥、夹在两段长正片间的完整明文插播做重复内容比较。
+    fun encryptedBreaks() = matches.filter { it.observation.keyRestored && !it.reused }.map { it.indices }
     var pending: Update? = null
         private set
 

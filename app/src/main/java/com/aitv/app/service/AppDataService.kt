@@ -50,6 +50,11 @@ object AppDataService {
     private const val KEY_AI_VISION_API_KEY = "ai_vision_api_key"
     private const val KEY_AI_VISION_MODEL = "ai_vision_model"
     private const val KEY_AUTO_SKIP_AD_ENABLED = "auto_skip_ad_enabled"
+    private const val KEY_SMART_AD_BUFFER = "smart_ad_buffer"
+    private const val KEY_SMART_BUFFER_SECONDS = "smart_buffer_seconds"
+    private const val KEY_SMART_BUFFER_MIB = "smart_buffer_mib"
+    private const val KEY_AD_VISION = "ad_vision"
+    private const val KEY_PLAYBACK_AD_VISION = "playback_ad_vision"
     private const val KEY_AD_PREFETCH = "ad_prefetch"
     private const val KEY_AD_FINGERPRINT = "ad_fingerprint"
     private const val KEY_AD_RULE_LEARNING = "ad_rule_learning"
@@ -106,9 +111,6 @@ object AppDataService {
     private var aiVisionModelCache: String = ""
 
     @Volatile
-    private var autoSkipAdEnabledCache: Boolean = true
-
-    @Volatile
     private var githubProxyUrlCache: String = ""
 
     @Volatile
@@ -163,7 +165,6 @@ object AppDataService {
         aiVisionBaseUrlCache = prefs.getString(KEY_AI_VISION_BASE_URL, "") ?: ""
         aiVisionApiKeyCache = prefs.getString(KEY_AI_VISION_API_KEY, "") ?: ""
         aiVisionModelCache = prefs.getString(KEY_AI_VISION_MODEL, "") ?: ""
-        autoSkipAdEnabledCache = prefs.getBoolean(KEY_AUTO_SKIP_AD_ENABLED, true)
         githubProxyUrlCache = prefs.getString(KEY_GITHUB_PROXY_URL, "") ?: ""
         // 每次启动生成新的 session token
         generateSessionToken()
@@ -812,35 +813,53 @@ object AppDataService {
     fun hasAiVisionConfigSync(): Boolean =
         aiVisionBaseUrlCache.isNotBlank() && aiVisionApiKeyCache.isNotBlank()
 
-    fun isAutoSkipAdEnabledSync(): Boolean = autoSkipAdEnabledCache
+    // 复用旧开关的键。默认值只影响从未设置过智能缓冲的设备。
+    private const val DEFAULT_SMART_AD_BUFFER = true
+    internal val smartBufferSecondsOptions = listOf(30, 45, 60)
+    internal val smartBufferMiBOptions = listOf(32, 64, 128)
 
-    suspend fun saveAutoSkipAdEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
-        prefs.edit().putBoolean(KEY_AUTO_SKIP_AD_ENABLED, enabled).apply()
-        autoSkipAdEnabledCache = enabled
+    private fun adFlag(key: String, default: Boolean = true) =
+        if (::prefs.isInitialized) prefs.getBoolean(key, default) else default
+
+    fun isAutoSkipAdEnabledSync() = adFlag(KEY_AUTO_SKIP_AD_ENABLED)
+    fun isSmartAdBufferEnabledSync() = ::prefs.isInitialized && prefs.getBoolean(KEY_SMART_AD_BUFFER, DEFAULT_SMART_AD_BUFFER)
+    fun isAdPrefetchEnabledSync() = adFlag(KEY_AD_PREFETCH)
+    fun isAdFingerprintEnabledSync() = adFlag(KEY_AD_FINGERPRINT)
+    fun isAdRuleLearningEnabledSync() = adFlag(KEY_AD_RULE_LEARNING)
+    fun isHiddenAdProbeEnabledSync() = adFlag(KEY_HIDDEN_AD_PROBE, false)
+    // 仅记录去广告的调用意愿。接口是否可用由 hasAiVisionConfigSync 判断，源优选另行控制。
+    fun isAdVisionEnabledSync() = adFlag(KEY_AD_VISION)
+    fun isPlaybackAdVisionEnabledSync() = adFlag(KEY_PLAYBACK_AD_VISION, false)
+
+    // apply 同步更新内存、异步落盘，遥控器连续按键也按提交顺序生效。
+    private fun saveAdFlag(key: String, enabled: Boolean) {
+        prefs.edit().putBoolean(key, enabled).apply()
         AdSkipService.invalidate()
     }
 
-    fun isAdPrefetchEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_PREFETCH, true)
-    fun isAdFingerprintEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_FINGERPRINT, true)
-    fun isAdRuleLearningEnabledSync() = !::prefs.isInitialized || prefs.getBoolean(KEY_AD_RULE_LEARNING, true)
-    fun isHiddenAdProbeEnabledSync() = ::prefs.isInitialized && prefs.getBoolean(KEY_HIDDEN_AD_PROBE, false)
+    fun saveAutoSkipAdEnabled(enabled: Boolean) = saveAdFlag(KEY_AUTO_SKIP_AD_ENABLED, enabled)
+    fun saveSmartAdBufferEnabled(enabled: Boolean) = saveAdFlag(KEY_SMART_AD_BUFFER, enabled)
+    fun saveAdPrefetchEnabled(enabled: Boolean) = saveAdFlag(KEY_AD_PREFETCH, enabled)
+    fun saveAdFingerprintEnabled(enabled: Boolean) = saveAdFlag(KEY_AD_FINGERPRINT, enabled)
+    fun saveAdRuleLearningEnabled(enabled: Boolean) = saveAdFlag(KEY_AD_RULE_LEARNING, enabled)
+    fun saveHiddenAdProbeEnabled(enabled: Boolean) = saveAdFlag(KEY_HIDDEN_AD_PROBE, enabled)
+    fun saveAdVisionEnabled(enabled: Boolean) = saveAdFlag(KEY_AD_VISION, enabled)
+    fun savePlaybackAdVisionEnabled(enabled: Boolean) = saveAdFlag(KEY_PLAYBACK_AD_VISION, enabled)
 
-    fun saveAdPrefetchEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AD_PREFETCH, enabled).apply()
+    private fun bufferOption(key: String, choices: List<Int>, default: Int): Int {
+        if (!::prefs.isInitialized) return default
+        return prefs.getInt(key, default).takeIf { it in choices } ?: default
     }
 
-    fun saveAdFingerprintEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AD_FINGERPRINT, enabled).apply()
-        AdSkipService.invalidate()
-    }
+    fun smartBufferSecondsSync() = bufferOption(KEY_SMART_BUFFER_SECONDS, smartBufferSecondsOptions, 45)
+    fun smartBufferMiBSync() = bufferOption(KEY_SMART_BUFFER_MIB, smartBufferMiBOptions, 64)
 
-    fun saveAdRuleLearningEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AD_RULE_LEARNING, enabled).apply()
-        AdSkipService.invalidate()
-    }
+    fun saveSmartBufferSeconds(seconds: Int) = saveBufferOption(KEY_SMART_BUFFER_SECONDS, smartBufferSecondsOptions, seconds)
+    fun saveSmartBufferMiB(mib: Int) = saveBufferOption(KEY_SMART_BUFFER_MIB, smartBufferMiBOptions, mib)
 
-    fun saveHiddenAdProbeEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_HIDDEN_AD_PROBE, enabled).apply()
+    private fun saveBufferOption(key: String, choices: List<Int>, value: Int) {
+        require(value in choices)
+        prefs.edit().putInt(key, value).apply()
         AdSkipService.invalidate()
     }
 

@@ -14,6 +14,20 @@ import kotlin.coroutines.resume
 
 internal fun adElapsedMs(started: Long): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 
+private val wholeRange = Regex("""bytes\s+0-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+
+/** 部分 CDN 对完整 GET 也返回 206。只接受覆盖整个文件的单一区间，调用方还要核实实收长度。 */
+internal fun Response.completeAdLength(): Long? {
+    val length = body?.contentLength() ?: return null
+    val ranges = headers("Content-Range")
+    if (ranges.isEmpty() && code != 206) return length
+    val range = ranges.singleOrNull() ?: return null
+    val (end, size) = wholeRange.matchEntire(range.trim())?.destructured ?: return null
+    val total = size.toLongOrNull() ?: return null
+    if (total <= 0 || end.toLongOrNull() != total - 1 || (length >= 0 && length != total)) return null
+    return total
+}
+
 internal sealed interface AdHttpResult {
     class Body(val bytes: ByteArray, val url: String) : AdHttpResult
     class Failure(val reason: String, val retryable: Boolean = false, val timedOut: Boolean = false) : AdHttpResult
@@ -45,12 +59,12 @@ internal suspend fun Call.readAdBody(maxBytes: Int, stats: AdHttpStats? = null):
                     response.use {
                         if (!cont.isActive) return
                         if (stats != null) stats.headersMs = adElapsedMs(stats.started)
-                        if (!it.isSuccessful || it.code == 206) {
+                        if (!it.isSuccessful) {
                             return@use AdHttpResult.Failure("http_${it.code}", it.code == 408 || it.code in 500..599)
                         }
                         val body = it.body ?: return@use AdHttpResult.Failure("empty_body")
                         val source = body.source()
-                        val length = body.contentLength()
+                        val length = it.completeAdLength() ?: return@use AdHttpResult.Failure("partial_response")
                         stats?.declaredBytes = length
                         if (length > maxBytes) return@use AdHttpResult.Failure("too_large")
                         val bytes = if (length >= 0) {

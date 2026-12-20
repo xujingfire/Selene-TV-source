@@ -98,6 +98,22 @@ class AdFingerprintTest {
     }
 
     @Test
+    fun clear_segment_digest_is_duration_checked_persistent_and_revoked_with_its_fingerprint() {
+        val file = temp.newFile()
+        val first = AdFingerprintLibrary(file)
+        val digest = "fe".repeat(32)
+        val sample = first.sample(signature(), "https://media.example/old.ts?token=secret", digest)
+        first.rememberSamples(listOf(sample)) { true }
+        val restored = AdFingerprintLibrary(file)
+        assertTrue(restored.matchBytes(digest, 6_020)!!.matches(signature()))
+        assertNull(restored.matchBytes(digest, 6_300))
+        assertNull(restored.matchBytes("12".repeat(32), 6_000))
+        assertFalse(file.readText().contains("secret"))
+        restored.forget(listOf(signature()))
+        assertNull(AdFingerprintLibrary(file).matchBytes(digest, 6_000))
+    }
+
+    @Test
     fun a_stale_batch_cannot_repopulate_the_library_after_clear() {
         val file = temp.newFile()
         val store = AdFingerprintLibrary(file)

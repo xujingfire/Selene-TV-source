@@ -162,10 +162,13 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     }
     var wasPlayingBeforePause by remember { mutableStateOf(false) }
     val autoSkipAdEnabled = remember { AppDataService.isAutoSkipAdEnabledSync() }
+    val smartBufferEnabled = remember { autoSkipAdEnabled && AppDataService.isSmartAdBufferEnabledSync() }
     val originalOnly = remember { mutableMapOf<EpisodeKey, AdTimeline>() }
     val sessionPositions = remember { mutableMapOf<Int, PlayProgress.Position>() }
     var exiting by remember { mutableStateOf(false) }
     var activePlayback by remember { mutableStateOf<EpisodePlayback?>(null) }
+    // 缓冲时 ExoPlayer 的 isPlaying 为 false，另记用户主动暂停，避免把暂停当作缓冲。
+    var playRequested by remember { mutableStateOf(true) }
     var pendingStartMs by remember { mutableLongStateOf(launch.startPositionMs) }
     var preparingPlaylist by remember { mutableStateOf(false) }
     var loadEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -243,18 +246,39 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             currentMs, controller.durationMs, launch.durationMs,
         ) ?: return
         val src = launch.sources.firstOrNull { sourceKey(it) == loaded.key.sourceKey } ?: return
-        val contentMs = originalOnly[loaded.key]?.toFilteredMs(currentMs) ?: currentMs
+        val contentMs = originalOnly[loaded.key]?.toFilteredMs(currentMs) ?: loaded.contentPositionMs(currentMs)
         sessionPositions[loaded.key.index] = PlayProgress.Position(loaded.key.sourceKey, progress.positionMs, contentMs)
         reporter.save(src, launch.title, loaded.key.index, progress.positionMs, progress.durationMs,
             force = force, contentPositionMs = contentMs)
+    }
+
+    // MPV 的 pause 属性异步回调，恢复时表面也可能尚未创建。直接传目标状态，避免反转旧状态。
+    fun resumePlayback() {
+        playRequested = true
+        if (!hostResumed) {
+            wasPlayingBeforePause = true
+        } else if (smartBufferEnabled && controller is MpvPlayerController) {
+            controller.setPlayWhenReady(true)
+        } else if (!controller.isPlaying) controller.togglePlay()
     }
 
     fun togglePlay() {
         if (activePlayback == null) return
         // 即将从「播放」切到「暂停」时强制保存一次（spec：暂停为保存时机）
         if (controller.isPlaying) saveProgress(force = true)
-        controller.togglePlay(); flashTick++; wake()
+        playRequested = !playRequested
+        if (smartBufferEnabled && controller is MpvPlayerController) {
+            controller.setPlayWhenReady(playRequested)
+        } else controller.togglePlay()
+        flashTick++; wake()
     }
+
+    fun seekManually(targetMs: Long) {
+        val loaded = activePlayback ?: return
+        loaded.onManualSeek(targetMs, controller.speed, fromMs = controller.positionMs)
+        controller.seekTo(targetMs)
+    }
+
     fun openPanel() { controlsVisible = true; panelTab = PanelTab.Detail; panelOpen = true }
 
     // 优选测速:并发测速 → 实时按分重排面板 sources → 每源出分;完成「只重排不切源」(不动 currentSourceKey)。
@@ -324,8 +348,9 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         return PlayProgress.resume(rec, currentSourceKey, timeline)
     }
 
-    fun loadPlayback(loaded: EpisodePlayback, playWhenReady: Boolean = true) {
+    fun loadPlayback(loaded: EpisodePlayback, playWhenReady: Boolean) {
         activePlayback = loaded
+        playRequested = playWhenReady
         if (!hostResumed) wasPlayingBeforePause = playWhenReady
         controller.load(loaded.prepared.playUrl, loaded.startMs, playWhenReady && hostResumed)
     }
@@ -339,14 +364,21 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 "stage=playback fallback=original reason=player_error started=${controller.hasStarted}",
             )
         }
-        val playWhenReady = automatic || correction != null || !controller.hasStarted ||
-            controller.isPlaying || controller.isBuffering
-        val timeline = loaded.prepared.timeline
+        val playWhenReady = when {
+            correction != null -> true
+            loaded.prepared.smart != null -> playRequested && !danmakuMenuOpen
+            else -> automatic || !controller.hasStarted || controller.isPlaying || controller.isBuffering
+        }
+        val timeline = loaded.contentTimeline
         originalOnly[loaded.key] = if (correction == null) timeline else timeline.restore(correction.startMs, correction.endMs)
         panelOpen = false
         loadPlayback(original, playWhenReady)
         playbackNotice = PlaybackNotice(
-            if (automatic) "过滤版播放失败，已切回原片" else "本集已恢复原片",
+            when {
+                !automatic -> "本集已恢复原片"
+                loaded.prepared.smart != null -> "智能缓冲异常，已切回原片"
+                else -> "过滤版播放失败，已切回原片"
+            },
             warning = automatic,
             waitForStart = playWhenReady,
         )
@@ -369,13 +401,21 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         wake()
     }
 
-    fun playEpisode(index: Int, startMs: Long, fromAnotherSource: Boolean = false, recordedDurationMs: Long = 0L) {
+    fun playEpisode(
+        index: Int, startMs: Long, fromAnotherSource: Boolean = false, recordedDurationMs: Long = 0L,
+        playWhenReady: Boolean = true,
+    ) {
         val key = EpisodeKey(currentSourceKey, index)
         val raw = launch.sources.firstOrNull { sourceKey(it) == key.sourceKey }?.episodes?.getOrNull(index) ?: return
         val filter = autoSkipAdEnabled && key !in originalOnly
         loadEpisodeJob?.cancel()
-        if (activePlayback != null) controller.pause()
+        val old = activePlayback
         activePlayback = null
+        playRequested = playWhenReady
+        if (old != null) {
+            controller.pause()
+            old.close()
+        }
         pendingStartMs = startMs
         preparingPlaylist = filter
         playbackNotice = null
@@ -389,7 +429,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 filter = if (filter) { url -> AdSkipService.prepareAdFreePlayUrl(url, launch.title) } else null,
             )
             preparingPlaylist = false
-            loadPlayback(loaded)
+            loadPlayback(loaded, playWhenReady)
             playbackNotice = loaded.filterMessage?.let {
                 PlaybackNotice(it, warning = loaded.prepared.failure != null)
             }
@@ -428,8 +468,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         !controller.isBuffering && controller.error == null
     val nextRawUrl = if (autoSkipAdEnabled && EpisodeKey(currentSourceKey, currentEpisode + 1) !in originalOnly)
         episodes.getOrNull(currentEpisode + 1) else null
-    LaunchedEffect(playback, stablePlayback, nextRawUrl) {
-        if (playback == null || !stablePlayback || nextRawUrl.isNullOrBlank()) return@LaunchedEffect
+    // 智能会话的下一集缓存只保留 90 秒，临近片尾再创建，避免与当前正片争用下载和磁盘。
+    val prefetchDue = playback?.prepared?.smart == null ||
+        (durationMs > 0 && durationMs - positionMs <= 60_000L * controller.speed)
+    LaunchedEffect(playback, stablePlayback, nextRawUrl, prefetchDue) {
+        if (playback == null || !stablePlayback || !prefetchDue || nextRawUrl.isNullOrBlank()) return@LaunchedEffect
         kotlinx.coroutines.delay(NEXT_EPISODE_PREFETCH_DELAY_MS)
         if (playback !== activePlayback || !controller.isPlaying || controller.isBuffering) return@LaunchedEffect
         try {
@@ -441,11 +484,34 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         }
     }
 
-    // 周期把播放器后端位置同步到 State
-    LaunchedEffect(Unit) {
+    // 两个内核共用当前播放时间轴。暂停、后台、拖动和缓冲时不跳转。
+    LaunchedEffect(playback, lifecycleOwner, restoreMenuOpen) {
         while (true) {
             controller.syncProgress()
-            kotlinx.coroutines.delay(500)
+            val smart = playback?.prepared?.smart
+            if (playback != null && smart != null && playback === activePlayback && !exiting) {
+                val active = hostResumed && playRequested && !danmakuMenuOpen &&
+                    !restoreMenuOpen && controller.error == null
+                val position = if (controller.hasStarted) controller.positionMs else playback.startMs
+                if (hostResumed && smart.failed) {
+                    restoreOriginal(automatic = true)
+                } else {
+                    val skip = playback.updateSmart(
+                        positionMs = position,
+                        playing = active && controller.hasStarted && controller.isPlaying && !controller.isBuffering,
+                        buffering = active && controller.isBuffering,
+                        speed = controller.speed,
+                    )
+                    if (skip != null) {
+                        controller.seekTo(skip.endMs)
+                        playbackNotice = PlaybackNotice(
+                            AdSkipService.formatSkipMessage(skip, position) + " · 按 ↓ 打开菜单可恢复原片",
+                            warning = false,
+                        )
+                    }
+                }
+            }
+            kotlinx.coroutines.delay(if (smart != null) 250L else 500L)
         }
     }
     // 每集拉取跳过段（best-effort，失败空列表）
@@ -567,14 +633,17 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     // 播放自然结束 → 自动下一集（最后一集则停止）
     DisposableEffect(playback, hasNext) {
         controller.onEnded = {
-            if (playback != null && playback === activePlayback && hasNext && controller.hasStarted && controller.error == null) goNext()
+            if (playback != null && playback === activePlayback && !exiting && controller.error == null) {
+                if (playback.prepared.smart?.failed == true) restoreOriginal(automatic = true)
+                else if (hasNext && controller.hasStarted) goNext()
+            }
         }
         onDispose { controller.onEnded = {} }
     }
 
     // 每个过滤版只回退一次。原片仍然失败才提示换源，两次错误码相同也能处理。
     LaunchedEffect(playback, controller.error) {
-        if (playback == null || playback !== activePlayback || controller.error == null) return@LaunchedEffect
+        if (playback == null || playback !== activePlayback || exiting || controller.error == null) return@LaunchedEffect
         if (playback.canRestore) {
             restoreOriginal(automatic = true)
         } else {
@@ -591,7 +660,20 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     hostResumed = false
-                    wasPlayingBeforePause = activePlayback != null && controller.isPlaying
+                    val loaded = activePlayback
+                    if (loaded?.prepared?.smart != null) {
+                        val position = if (controller.hasStarted) controller.positionMs else loaded.startMs
+                        loaded.updateSmart(position, playing = false, buffering = false, speed = controller.speed)
+                    }
+                    wasPlayingBeforePause = when {
+                        loaded == null -> false
+                        // 用户刚按下暂停或继续就切后台时，MPV 的 isPlaying 仍可能是旧值。
+                        smartBufferEnabled && controller is MpvPlayerController ->
+                            playRequested && !danmakuMenuOpen && controller.error == null
+                        loaded.prepared.smart != null -> playRequested && !danmakuMenuOpen &&
+                            (controller.isPlaying || controller.isBuffering || !controller.hasStarted)
+                        else -> controller.isPlaying
+                    }
                     saveProgress(force = true)
                     controller.onHostPause()
                 }
@@ -605,7 +687,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     wake()
                     if (wasPlayingBeforePause && activePlayback != null) {
                         wasPlayingBeforePause = false
-                        if (!controller.isPlaying) controller.togglePlay()
+                        resumePlayback()
                     }
                 }
                 else -> {}
@@ -617,7 +699,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     // 退出 / 离开时释放播放器
     DisposableEffect(Unit) {
-        onDispose { controller.release() }
+        onDispose {
+            loadEpisodeJob?.cancel()
+            activePlayback?.close()
+            controller.release()
+        }
     }
 
     // 播放/缓冲期间保持屏幕常亮，防止机器进入休眠/屏保；暂停或离开播放页后恢复系统息屏超时
@@ -710,6 +796,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             exiting = true
             loadEpisodeJob?.cancel()
             controller.pause()
+            activePlayback?.close()
             scope.launch {
                 reporter.awaitPendingWrites()
                 onExit()
@@ -971,8 +1058,10 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                                     // 齿轮段 OK：打开设置弹窗 = 暂停播放（定格做预览底）；关闭时若原本在播放则恢复（见 onDismiss）。
                                     onOpenSettings = {
                                         speedPopupOpen = false; aspectPopupOpen = false
-                                        danmakuWasPlaying = controller.isPlaying
-                                        if (controller.isPlaying) controller.pause()
+                                        danmakuWasPlaying = if (activePlayback?.prepared?.smart != null) {
+                                            playRequested
+                                        } else controller.isPlaying
+                                        if (danmakuWasPlaying) controller.pause()
                                         danmakuMenuOpen = true; wake()
                                     },
                                     toggleFocus = danmakuPillFocus,
@@ -1011,7 +1100,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                                     // 关闭弹窗：若打开前在播放则恢复播放。
                                     onDismiss = {
                                         danmakuMenuOpen = false
-                                        if (danmakuWasPlaying && !controller.isPlaying) controller.togglePlay()
+                                        if (danmakuWasPlaying) resumePlayback()
                                         wake()
                                     },
                                 )
@@ -1069,7 +1158,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         durationMs = durationMs,
                         controlsVisible = controlsVisible,
                         adRanges = emptyList(),
-                        onSeek = { if (activePlayback != null) controller.seekTo(it); wake() },
+                        onSeek = { seekManually(it); wake() },
                         onToggle = { togglePlay() },
                         onWake = { wake() },
                         onOpenPanel = { openPanel() },
@@ -1116,7 +1205,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                             Spacer(modifier = Modifier.width(4.dp))
                             val hint = when {
                                 playback?.canRestore != true -> "详情 · 选集 · 换源"
-                                playback.prepared.corrections.isEmpty() -> "详情 · 选集 · 换源 · 恢复原片"
+                                playback.corrections.isEmpty() -> "详情 · 选集 · 换源 · 恢复原片"
                                 else -> "详情 · 选集 · 换源 · 恢复原片或纠错"
                             }
                             Text(text = hint, color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
@@ -1148,7 +1237,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                             onSkip = {
                                 // 片头/回顾/片尾一律 seek 到本段末——片尾不在此跳下一集，
                                 // 是否续集交回「本集自然播完 onEnded→goNext」既有逻辑。
-                                controller.seekTo(minOf(lastSkipEndMs, durationMs))
+                                seekManually(minOf(lastSkipEndMs, durationMs))
                                 wake()
                                 try { scrubberFocus.requestFocus() } catch (_: Exception) {}
                             },
@@ -1186,7 +1275,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                     onRestoreOriginal = if (playback?.canRestore == true) {
                         {
                             if (activePlayback === playback) {
-                                if (playback.prepared.corrections.isEmpty()) restoreOriginal(automatic = false)
+                                if (playback.corrections.isEmpty()) restoreOriginal(automatic = false)
                                 else restoreMenuOpen = true
                             }
                         }
@@ -1215,7 +1304,8 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                             saveProgress(force = true)
                             reporter.resetThrottle()
                             val carriedMs = activePlayback?.let {
-                                if (controller.hasStarted) controller.positionMs else it.startMs
+                                val position = if (controller.hasStarted) controller.positionMs else it.startMs
+                                it.contentPositionMs(position)
                             } ?: pendingStartMs
                             val startMs = EpisodePlayback.transferMs(
                                 carriedMs,
@@ -1223,7 +1313,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                                 originalOnly[EpisodeKey(key, currentEpisode)],
                             )
                             currentSourceKey = key
-                            playEpisode(currentEpisode, startMs, fromAnotherSource = true)
+                            // 智能缓冲切源时，包括预热完成前连续换源，都保留用户的暂停选择。
+                            playEpisode(
+                                currentEpisode, startMs, fromAnotherSource = true,
+                                playWhenReady = !smartBufferEnabled || playRequested,
+                            )
                         }
                         panelOpen = false; wake()
                     },
@@ -1246,7 +1340,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
         if (restoreMenuOpen && playback != null) {
             RestoreOriginalMenu(
-                corrections = playback.prepared.corrections,
+                corrections = playback.corrections,
                 onDismiss = { restoreMenuOpen = false },
                 onRestore = { correction ->
                     if (activePlayback === playback && restoreMenuOpen) {

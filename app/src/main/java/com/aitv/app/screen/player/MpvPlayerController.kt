@@ -16,6 +16,29 @@ import dev.jdtech.mpv.MPVLib
 import com.aitv.app.service.AppDataService
 import com.aitv.app.service.MediaHttp
 
+/** 无 Surface 时只更新待载入文件的播放意图，不能把恢复操作发给旧文件。 */
+internal class MpvPlaybackRequest(private val applyPlaying: (Boolean) -> Unit) {
+    private var pending: ((Boolean) -> Unit)? = null
+    private var pendingPlay = false
+
+    fun defer(play: Boolean, load: (Boolean) -> Unit) {
+        pendingPlay = play
+        pending = load
+    }
+
+    fun attach() {
+        val load = pending ?: return
+        pending = null
+        load(pendingPlay)
+    }
+
+    fun request(play: Boolean) {
+        if (pending != null) pendingPlay = play else applyPlaying(play)
+    }
+
+    fun toggle(isPlaying: Boolean) = request(if (pending != null) !pendingPlay else !isPlaying)
+}
+
 /**
  * 基于 libmpv 的 VideoPlayer 实现。仅在 API>=26 由 PlayerFactory 构造。
  * 状态通过 MPVLib 属性观察回调（工作线程）切回主线程更新。
@@ -33,9 +56,11 @@ class MpvPlayerController(
     private val mpv: MPVLib = MPVLib.create(context)!!
 
     private val main = Handler(Looper.getMainLooper())
-    private var pendingUrl: String? = null
-    private var pendingStartMs: Long = 0
-    private var pendingPlayWhenReady: Boolean = true
+    private val playbackRequest = MpvPlaybackRequest { play ->
+        mpv.setPropertyString("pause", if (play) "no" else "yes")
+        // 初始 pause 已为 no 时，设置相同值不会产生变更回调。先同步请求，后续以属性通知为准。
+        isPlaying = play
+    }
     private var surfaceAttached = false
     @Volatile private var released = false
 
@@ -124,13 +149,13 @@ class MpvPlayerController(
         )
 
         mpv.init()
+        mpv.addObserver(this)
         mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         mpv.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
         mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
         mpv.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-        mpv.addObserver(this)
     }
 
     override fun load(url: String, startMs: Long, playWhenReady: Boolean) {
@@ -142,8 +167,7 @@ class MpvPlayerController(
         // 让加载月牙立即出现，避免首帧前一段纯黑无反馈；首帧到达（time-pos>0）时清掉。
         isBuffering = true
         if (!surfaceAttached) {
-            pendingUrl = url; pendingStartMs = startMs
-            pendingPlayWhenReady = playWhenReady
+            playbackRequest.defer(playWhenReady) { play -> doLoad(url, startMs, play) }
             return
         }
         doLoad(url, startMs, playWhenReady)
@@ -162,18 +186,18 @@ class MpvPlayerController(
         } else {
             mpv.command(arrayOf("loadfile", url, "replace"))
         }
-        mpv.setPropertyString("pause", if (playWhenReady) "no" else "yes")
+        setPlayWhenReady(playWhenReady)
     }
 
     override fun seekTo(ms: Long) {
         mpv.command(arrayOf("seek", (ms / 1000.0).coerceAtLeast(0.0).toString(), "absolute"))
     }
 
-    override fun togglePlay() {
-        mpv.setPropertyString("pause", if (isPlaying) "yes" else "no")
-    }
+    internal fun setPlayWhenReady(play: Boolean) = playbackRequest.request(play)
 
-    override fun pause() { mpv.setPropertyString("pause", "yes") }
+    override fun togglePlay() = playbackRequest.toggle(isPlaying)
+
+    override fun pause() = setPlayWhenReady(false)
 
     // mpv 直播流通常不可 seek，解暂停后自然回到边缘；此处 no-op 即可。
     override fun seekToLiveEdge() {}
@@ -201,7 +225,7 @@ class MpvPlayerController(
         main.post {
             if (released) return@post
             when (property) {
-                "pause" -> isPlaying = !value
+                "pause" -> isPlaying = fileActive && !value
                 "paused-for-cache" -> isBuffering = value
                 "eof-reached" -> if (value) onEnded()
             }
@@ -228,6 +252,7 @@ class MpvPlayerController(
             // 旧文件因 replace 停止：吞掉，不算失败（切频道/切集的正常现象）。
             if (pendingStopEndFiles > 0) { pendingStopEndFiles--; return@post }
             fileActive = false
+            isPlaying = false
             // 走到这里是「新文件」自己结束：未起播过即视为加载失败（死链/无法解码）。
             if (!hasStarted) error = "mpv: playback failed"
         }
@@ -245,7 +270,7 @@ class MpvPlayerController(
                             mpv.setOptionString("force-window", "yes")
                             mpv.setPropertyString("vo", "gpu")
                             surfaceAttached = true
-                            pendingUrl?.let { doLoad(it, pendingStartMs, pendingPlayWhenReady); pendingUrl = null }
+                            playbackRequest.attach()
                         }
                         override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
                             if (released) return

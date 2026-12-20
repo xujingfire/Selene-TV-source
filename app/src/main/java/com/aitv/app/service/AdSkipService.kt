@@ -3,13 +3,18 @@ package com.aitv.app.service
 import android.util.Log
 import com.aitv.app.server.LocalM3u8Server
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,25 +41,19 @@ data class PreparedPlayUrl(
     val failure: AdSkipFailure? = null,
     internal val reviewTimedOut: Boolean = false,
     internal val corrections: List<AdCorrection> = emptyList(),
+    internal val smart: SmartAdSession? = null,
 )
 
 /** 点播列表预处理。播放和下一集预分析共享同一份限时缓存，取消时绝不发布未完成的列表。 */
 object AdSkipService {
-    private const val MIN_SKIP_REMAINING_MS = 1_500L
-    private const val SKIP_LEAD_MARGIN_MS = 300L
-    internal const val PRE_SKIP_LEAD_MS = 600L
     internal const val REARM_BEFORE_START_MS = 3_000L
     private const val ANALYSIS_MS = 3_000L
     private const val FOREGROUND_REVIEW_MS = 8_000L
     private const val FOREGROUND_PROBE_MS = 2_800L
     private const val BACKGROUND_REVIEW_MS = 12_000L
     private val DIRECT_VIDEO_EXTS = listOf(".mp4", ".mkv", ".avi", ".flv", ".mov", ".webm")
+    private val visionEnabled get() = AppDataService.isAdVisionEnabledSync() && AppDataService.hasAiVisionConfigSync()
     private val loader by lazy { AdPlaylistLoader(MediaHttp.httpClient) }
-
-    private sealed interface Sample {
-        class LocalMatch(val signature: AdFingerprint) : Sample
-        class Vision(val jpeg: String, val signature: AdFingerprint?) : Sample
-    }
 
     private class Samples {
         val confirmed = mutableListOf<AdFingerprintLibrary.Entry>()
@@ -113,6 +112,33 @@ object AdSkipService {
     private val writes = Any()
     private val generation = AtomicInteger()
     private val requestIds = AtomicInteger()
+    private val expiryScope = CoroutineScope(Dispatchers.IO)
+    private var expiryJob: Job? = null
+    private var nextSession: Pair<String, CacheEntry>? = null
+
+    // 先由准备任务持有目录和路由，直到成功把会话交给播放器或下一集缓存。
+    private class Preparation(val root: File?) {
+        var disk: SmartSegmentCache? = null
+        var session: SmartAdSession? = null
+        fun release() {
+            session?.close() ?: disk?.close()
+            session = null
+            disk = null
+        }
+    }
+
+    /** 只保留下一集的一份预分析会话。播放器取走后独占，不能被缓存过期或另一集关闭。 */
+    private fun setNext(next: Pair<String, CacheEntry>?) {
+        expiryJob?.cancel()
+        nextSession?.second?.value?.smart?.close()
+        nextSession = next
+        expiryJob = if (next == null) null else expiryScope.launch {
+            delay(90_000)
+            synchronized(cache) {
+                if (nextSession === next) setNext(null)
+            }
+        }
+    }
 
     internal fun isDirectVideoUrl(url: String): Boolean {
         val path = url.trim().substringBefore('?').substringBefore('#').lowercase()
@@ -122,6 +148,7 @@ object AdSkipService {
     internal fun invalidate() = synchronized(cache) {
         generation.incrementAndGet()
         cache.clear()
+        setNext(null)
     }
 
     suspend fun clearFingerprints() = withContext(Dispatchers.IO) {
@@ -149,6 +176,28 @@ object AdSkipService {
         }
     }
 
+    /** 仅在实际播放中合并独立复核的新证据。预热本身、单个隐藏疑点和本地复用均不能训练库。 */
+    internal fun recordPlayback(
+        revision: Int,
+        rules: AdRuleLearning.Update?,
+        breaks: CrossFilmAds.Update?,
+        samples: List<AdFingerprintLibrary.Entry>,
+        rejected: List<AdFingerprint>,
+    ) = synchronized(writes) {
+        fun valid() = generation.get() == revision
+        if (!valid()) return@synchronized
+        rules?.let {
+            AdFingerprintStore.rules.rememberAll(it.observations.filter { o -> o.confirmation != null },
+                it.rejected, stillValid = ::valid)
+        }
+        breaks?.let {
+            AdFingerprintStore.breaks.rememberAll(it.observations.filter { o -> o.confirmed },
+                it.rejected, stillValid = ::valid)
+        }
+        AdFingerprintStore.rememberSamples(samples, ::valid)
+        AdFingerprintStore.forget(rejected)
+    }
+
     suspend fun prefetch(playUrl: String, title: String = "") {
         if (AppDataService.isAdPrefetchEnabledSync()) prepare(playUrl, title, background = true)
     }
@@ -156,7 +205,29 @@ object AdSkipService {
     suspend fun prepareAdFreePlayUrl(playUrl: String, title: String = ""): PreparedPlayUrl =
         prepare(playUrl, title, background = false)
 
-    private suspend fun prepare(playUrl: String, title: String, background: Boolean): PreparedPlayUrl = withContext(Dispatchers.IO) {
+    internal suspend fun prepare(
+        playUrl: String,
+        title: String,
+        background: Boolean,
+        smartRoot: File? = if (AppDataService.isSmartAdBufferEnabledSync()) {
+            AppDataService.getCacheDirSync()?.resolve("smart-hls")
+        } else null,
+    ): PreparedPlayUrl {
+        val owner = Preparation(smartRoot)
+        var delivered = false
+        try {
+            val result = prepareOnIo(playUrl, title, background, owner)
+            delivered = result.smart != null && result.smart === owner.session
+            return result
+        } finally {
+            // 包括从 IO 切回主线程交付结果时的取消。
+            if (!delivered) owner.release()
+        }
+    }
+
+    private suspend fun prepareOnIo(
+        playUrl: String, title: String, background: Boolean, owner: Preparation,
+    ): PreparedPlayUrl = withContext(Dispatchers.IO) {
         val original = PreparedPlayUrl(playUrl)
         val started = System.nanoTime()
         val id = requestIds.incrementAndGet()
@@ -179,10 +250,20 @@ object AdSkipService {
             withTimeoutOrNull(AdPlaylistLoader.MAX_LOAD_MS + ANALYSIS_MS + reviewMs) {
                 lock.withLock {
                     if (generation.get() != revision) return@withLock original
-                    val cached = synchronized(cache) { cache[playUrl] }
+                    val cached = synchronized(cache) {
+                        if (owner.root == null) cache[playUrl] else {
+                            val next = nextSession?.takeIf { it.first == playUrl }?.second
+                            if (next != null && !background) {
+                                owner.session = next.value.smart
+                                nextSession = null
+                                expiryJob?.cancel()
+                            }
+                            next
+                        }
+                    }
                     if (cached != null && cached.current(titleDigest)) {
                         val value = cached.value
-                        val filtered = value.removedSegmentCount > 0
+                        val filtered = value.removedSegmentCount > 0 || value.smart != null
                         val ttl = if (filtered) TimeUnit.MINUTES.toNanos(90) else TimeUnit.SECONDS.toNanos(60)
                         if (System.nanoTime() - cached.createdNanos < ttl &&
                             (!filtered || LocalM3u8Server.isEntryActive(value.playUrl))) {
@@ -190,11 +271,12 @@ object AdSkipService {
                             if (background || cached.record(revision)) {
                                 if (generation.get() != revision) return@withLock original
                                 trace("stage=cache hit=true")
-                                return@withLock value
+                                return@withLock if (background && value.smart != null) original else value
                             }
                             synchronized(cache) { cache.remove(playUrl) }
                         }
                     }
+                    owner.release()
                     trace("stage=load")
                     val media = when (val load = loader.load(playUrl, ::trace)) {
                         is PlaylistLoad.Failed -> return@withLock original.copy(failure = load.failure)
@@ -203,10 +285,11 @@ object AdSkipService {
                     currentCoroutineContext().ensureActive()
                     val crossFilm = titleDigest?.let { CrossFilmAds(it, AdFingerprintStore.breaks) }
                     val learning = if (AppDataService.isAdFingerprintEnabledSync() && AppDataService.isAdRuleLearningEnabledSync()) {
-                        AdRuleLearning(AdFingerprintStore.rules, canAudit = AppDataService.hasAiVisionConfigSync())
+                        AdRuleLearning(AdFingerprintStore.rules, canAudit = visionEnabled &&
+                            (owner.root == null || AppDataService.isPlaybackAdVisionEnabledSync()))
                     } else null
                     val samples = Samples()
-                    val prepared = filter(media, original, background, revision, crossFilm, learning, samples, ::trace)
+                    val prepared = filter(media, original, background, revision, crossFilm, learning, samples, owner, ::trace)
                     currentCoroutineContext().ensureActive()
                     val complete = prepared.failure == null && !prepared.reviewTimedOut
                     // 即使另一个切片或可选抽查超时，已经明确判否的记录也要撤销。
@@ -217,9 +300,19 @@ object AdSkipService {
                     currentCoroutineContext().ensureActive()
                     synchronized(cache) {
                         if (generation.get() != revision) return@withLock original
-                        if ((!current || !entry.current(titleDigest)) && prepared.removedSegmentCount > 0) return@withLock original
+                        if ((!current || !entry.current(titleDigest)) &&
+                            (prepared.removedSegmentCount > 0 || prepared.smart != null)) return@withLock original
+                        if (prepared.smart != null && background) {
+                            if (complete && current) {
+                                setNext(playUrl to entry)
+                                prepared.smart.preload()
+                                owner.session = null
+                                owner.disk = null
+                            }
+                            return@withLock original
+                        }
                         // 抽查超时可以静默起播，但不能用未完成的预分析覆盖下次正式复核。
-                        if (complete && current) cache[playUrl] = entry
+                        if (complete && current && prepared.smart == null) cache[playUrl] = entry
                         prepared
                     }
                 }
@@ -244,21 +337,28 @@ object AdSkipService {
         crossFilm: CrossFilmAds?,
         learning: AdRuleLearning?,
         changes: Samples,
+        owner: Preparation,
         trace: (String) -> Unit,
     ): PreparedPlayUrl {
         val url = media.url
         val text = media.content
+        val shared = owner.root?.takeUnless {
+            text.contains("#EXT-X-MAP:", true) || text.contains("#EXT-X-GAP", true)
+        }?.let { root ->
+            SmartSegmentCache(root, MediaHttp.httpClient, AppDataService.smartBufferMiBSync() * 1024L * 1024L, trace)
+                .also { owner.disk = it }.takeIf { it.available }
+        }
         val analysisStarted = System.nanoTime()
         val report = HlsAdAnalyzer.analyze(text, url, crossFilm?.candidates, learning?.mainDirectories)
         val suspected = report.suspectedAdRanges
         trace("stage=analyze tookMs=${adElapsedMs(analysisStarted)} segments=${report.totalSegments} candidates=${suspected.size} " +
             "repeated=${suspected.count { it.repeatedInsert }}")
         currentCoroutineContext().ensureActive()
-        val hasAi = AppDataService.hasAiVisionConfigSync()
+        val hasAi = visionEnabled
         val useLibrary = AppDataService.isAdFingerprintEnabledSync()
         val canCheck = hasAi || (useLibrary && AdFingerprintStore.hasEntries())
         val probe = canCheck && AppDataService.isHiddenAdProbeEnabledSync()
-        if (!probe && suspected.none { it.confidence != AdConfidence.LOW }) {
+        if (shared == null && !probe && suspected.none { it.confidence != AdConfidence.LOW }) {
             trace("stage=skip reason=no_candidates")
             return original
         }
@@ -275,77 +375,37 @@ object AdSkipService {
             trace("stage=rules hits=${learning.hits} audits=${learning.audits} " +
                 "mainDirs=${learning.mainDirectories.size} protected=$protected")
         }
-        val probes = if (probe) HlsAdAnalyzer.hiddenProbeIndices(segments, AdReview.MAX_PROBES, ranges) else emptyList()
-        val lowRam = AppDataService.isLowRamDeviceSync()
-        val clips = FrameWatermarkDetector.newAdSegmentLoader(lowRam)
-        val vision = ConcurrentHashMap<Int, AdFingerprint>()
-        val matched = ConcurrentHashMap<Int, AdFingerprint>()
-        val samples = AtomicInteger()
-        val hits = AtomicInteger()
-        val requests = AtomicInteger()
-        val budget = when {
-            !canCheck -> 0L
-            background -> BACKGROUND_REVIEW_MS
-            else -> FOREGROUND_REVIEW_MS
-        }
+        val engine = AdRecognitionEngine(shared, useLibrary, hasAi, { generation.get() == revision }, trace)
+        val evidence = ConcurrentHashMap<Int, AdRecognitionEngine.Evidence>()
         val reviewStarted = System.nanoTime()
-        val review = AdReview.decide(
-            segments, ranges, probes, budget,
-            concurrency = if (background) 1 else 3,
-            probeTimeoutMs = if (background) budget else FOREGROUND_PROBE_MS,
-            priority = learning?.priority.orEmpty(),
-        ) { index ->
-            if (learning?.isProtected(index, segments) == true) return@decide null
-            val segment = segments[index]
-            val duration = segment.endMs - segment.startMs
-            if (!hasAi && !AdFingerprintStore.hasDuration(duration)) return@decide null
-            samples.incrementAndGet()
-            fun log(event: String) = trace("$event index=$index")
-            val sample = FrameWatermarkDetector.sampleAdSegment(segment, clips, lowRam, ::log) { frames, bytes ->
-                val signature = if (useLibrary) {
-                    adStep("fingerprint", ::log) {
-                        AdFingerprint.create(frames, duration) {
-                            adStep("audio", ::log) { AdFingerprint.audioFromSegment(bytes) }
-                        }
-                    }
-                } else null
-                when {
-                    signature != null && learning?.isAudit(index) != true &&
-                        AdFingerprintStore.match(signature) -> Sample.LocalMatch(signature)
-                    hasAi -> Sample.Vision(adStep("jpeg", ::log) { AiVisionService.encodeAdSegment(frames) }, signature)
-                    else -> null
-                }
-            } ?: return@decide null
-            currentCoroutineContext().ensureActive()
-            if (generation.get() != revision) return@decide null
-            when (sample) {
-                is Sample.LocalMatch -> {
-                    matched[index] = sample.signature
-                    log("stage=match result=hit")
-                    hits.incrementAndGet()
-                    true
-                }
-                is Sample.Vision -> {
-                    requests.incrementAndGet()
-                    val ad = adStep("ai", ::log) { AiVisionService.isAdSegment(sample.jpeg) }
-                    currentCoroutineContext().ensureActive()
-                    if (ad != null && sample.signature != null) vision[index] = sample.signature
-                    ad
-                }
+        // 智能模式起播只做清单判定。包括续播在内，缓存窗口由播放器的实际落点决定。
+        val review = if (shared != null || !canCheck) {
+            AdReview.decide(segments, ranges)
+        } else {
+            val probes = if (probe) HlsAdAnalyzer.hiddenProbeIndices(segments, AdReview.MAX_PROBES, ranges) else emptyList()
+            val budget = if (background) BACKGROUND_REVIEW_MS else FOREGROUND_REVIEW_MS
+            AdReview.decide(
+                segments, ranges, probes, budget, concurrency = if (background) 1 else 3,
+                probeTimeoutMs = if (background) budget else FOREGROUND_PROBE_MS,
+                priority = learning?.priority.orEmpty(),
+            ) { index ->
+                if (learning?.isProtected(index, segments) == true) return@decide null
+                val hit = engine.inspect(segments[index], null, learning?.isAudit(index) == true, permitVision = true)
+                evidence[index] = hit
+                hit.ad
             }
         }
-        val reviewMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reviewStarted)
-        val result = learning?.reviewed(review, segments, matched.keys) ?: review
+        val matched = evidence.filterValues { !it.fromAi && it.ad == true }.keys
+        val result = learning?.reviewed(review, segments, matched) ?: review
         crossFilm?.reviewed(result, learning)
-        // 抽检绕开了旧画面指纹。若旧指纹与本次明确的正片判定冲突，一并撤销。
-        for ((index, signature) in vision) {
-            if (learning?.isAudit(index) == true && result.verified[index] == false) changes.rejected += signature
+        val signatures = evidence.mapNotNull { (i, e) -> e.signature?.let { i to it } }.toMap()
+        for ((i, fp) in signatures) {
+            if (learning?.isAudit(i) == true && result.verified[i] == false) changes.rejected += fp
         }
-        trace("stage=review tookMs=$reviewMs budgetMs=$budget probes=${probes.size} lowRam=$lowRam " +
-            "samples=${samples.get()} localHits=${hits.get()} " +
-            "aiAttempts=${requests.get()} reviewTimeout=${result.timedOut} timeoutStage=${result.timeout ?: "none"} " +
-            "removed=${result.removed.size}")
-        if (result.removed.isEmpty()) {
+        trace("stage=review tookMs=${adElapsedMs(reviewStarted)} smart=${shared != null} " +
+            "samples=${evidence.size} localHits=${matched.size} reviewTimeout=${result.timedOut} " +
+            "timeoutStage=${result.timeout ?: "none"} removed=${result.removed.size}")
+        if (result.removed.isEmpty() && shared == null) {
             return original.copy(
                 failure = if (result.timeout == AdReview.Timeout.CANDIDATES) AdSkipFailure.REVIEW_TIMEOUT else null,
                 reviewTimedOut = result.timedOut,
@@ -353,22 +413,35 @@ object AdSkipService {
         }
         currentCoroutineContext().ensureActive()
         val rewriteStarted = System.nanoTime()
-        val stripped = HlsAdAnalyzer.stripSegments(text, url, result.removed)
+        val stripped = if (result.removed.isEmpty()) {
+            HlsStripResult(HlsAdAnalyzer.absolutePlaylist(text, url), 0, 0, 0L)
+        } else HlsAdAnalyzer.stripSegments(text, url, result.removed)
         if (stripped.removedSegmentCount != result.removed.size) return original.copy(failure = AdSkipFailure.REWRITE)
         trace("stage=rewrite tookMs=${adElapsedMs(rewriteStarted)} ranges=${stripped.removedRangeCount}")
         currentCoroutineContext().ensureActive()
-        val localUrl = LocalM3u8Server.register(stripped.playlist)
-            ?: return original.copy(failure = AdSkipFailure.LOCAL_SERVER)
+        val timeline = AdTimeline.fromRemoved(segments, result.removed)
+        val smart = shared?.let {
+            val detector = SmartAdDetector(segments, result, ranges, timeline, crossFilm,
+                learning, revision, it, engine, AppDataService.isHiddenAdProbeEnabledSync())
+            SmartBuffer.create(stripped.playlist, it, detector) { generation.get() == revision }
+                ?.also { session -> owner.session = session }
+        }
+        val localUrl = smart?.playUrl ?: if (result.removed.isNotEmpty()) {
+            LocalM3u8Server.register(stripped.playlist) ?: return original.copy(failure = AdSkipFailure.LOCAL_SERVER)
+        } else return original
         // 仅保存通过三帧复核且最终确实过滤的样本。规则命中、单个隐藏疑点、指纹命中均不学习。
-        vision.filterKeys { it in result.removed && result.verified[it] == true }.mapTo(changes.confirmed) { (index, fp) ->
-            AdFingerprintStore.sample(fp, segments[index].url)
+        for ((i, fp) in signatures) {
+            if (i in result.removed && evidence[i]?.fromAi == true && result.verified[i] == true) {
+                changes.confirmed += AdFingerprintStore.sample(fp, segments[i].url)
+            }
         }
         return PreparedPlayUrl(
             localUrl, stripped.removedSegmentCount, stripped.removedRangeCount, stripped.removedDurationMs,
-            AdTimeline.fromRemoved(segments, result.removed), segments.last().endMs,
+            timeline, segments.last().endMs,
             reviewTimedOut = result.timedOut,
+            smart = smart,
             corrections = learning?.corrections(segments, result, crossFilm?.candidates.orEmpty(),
-                matched + vision, revision).orEmpty(),
+                signatures, revision).orEmpty(),
         )
     }
 
@@ -379,32 +452,6 @@ object AdSkipService {
     fun rearmSkippedRanges(skippedStartTimesMs: MutableSet<Long>, positionMs: Long) {
         if (skippedStartTimesMs.isEmpty()) return
         skippedStartTimesMs.removeAll { startMs -> positionMs < startMs - REARM_BEFORE_START_MS }
-    }
-
-    fun pickAdRangeToSkip(
-        ranges: List<AdTimeRange>,
-        positionMs: Long,
-        durationMs: Long,
-        skippedStartTimesMs: Set<Long>,
-    ): AdTimeRange? {
-        for (range in ranges) {
-            if (range.endMs <= range.startMs) continue
-            if (range.endMs - range.startMs < MIN_SKIP_REMAINING_MS) continue
-            if (range.startMs in skippedStartTimesMs) continue
-            val triggerStart = (range.startMs - PRE_SKIP_LEAD_MS).coerceAtLeast(0L)
-            val effectiveEnd = if (durationMs > 0L) minOf(range.endMs, durationMs) else range.endMs
-            if (positionMs in triggerStart until effectiveEnd &&
-                effectiveEnd - positionMs >= MIN_SKIP_REMAINING_MS
-            ) {
-                return range
-            }
-        }
-        return null
-    }
-
-    fun computeSkipTargetMs(range: AdTimeRange, durationMs: Long): Long {
-        val raw = range.endMs + SKIP_LEAD_MARGIN_MS
-        return if (durationMs > 0L) minOf(raw, durationMs) else raw
     }
 
     fun formatSkipMessage(range: AdTimeRange, currentPositionMs: Long): String {
