@@ -42,6 +42,7 @@ import com.aitv.app.model.SourcePurity
 import com.aitv.app.model.SourceSpeed
 import com.aitv.app.model.SpeedTestState
 import com.aitv.app.model.VideoInfo
+import com.aitv.app.service.SpeedTestService
 import kotlin.math.roundToInt
 
 // 两个文本实例之间的间隔（dp）
@@ -320,25 +321,22 @@ fun VideoCard(
                     }
                 }
 
-                // 测速角标（封面底部条）：测速中 → 「测速中」；DONE → 「1080p · 2.1MB/s」；FAILED → 「超时」
+                // 顶部两角留给选中勾和集数/进度。检测结果跟随测速条排列，不随选中状态移动。
                 if (speed != null) {
-                    val label = com.aitv.app.service.SpeedTestService.badgeLabel(speed)
-                    val labelColor = when (speed.state) {
-                        SpeedTestState.FAILED -> Color(0xFFE57373)
-                        SpeedTestState.TESTING -> Color.White.copy(alpha = 0.7f)
-                        SpeedTestState.DONE -> Color.White
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                            .background(Color.Black.copy(alpha = 0.62f))
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    Column(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()) {
+                        if (from == VideoCardSource.SOURCE) SourcePurityBadge(speed)
                         Text(
-                            text = label,
-                            color = labelColor,
+                            text = SpeedTestService.badgeLabel(speed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.62f))
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                            textAlign = TextAlign.Center,
+                            color = when (speed.state) {
+                                SpeedTestState.FAILED -> Color(0xFFE57373)
+                                SpeedTestState.TESTING -> Color.White.copy(alpha = 0.7f)
+                                SpeedTestState.DONE -> Color.White
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.W600,
                             maxLines = 1,
@@ -363,34 +361,6 @@ fun VideoCard(
                             fontSize = style.episodeFontSize.sp,
                             fontWeight = FontWeight.Bold
                         )
-                    }
-                }
-
-                // 纯净度角标（选源场景，左上角）
-                if (from == VideoCardSource.SOURCE && speed != null) {
-                    val purityLabel = com.aitv.app.service.SpeedTestService.purityBadgeLabel(speed)
-                    if (purityLabel != null) {
-                        val badgeColor = when (speed.purity) {
-                            SourcePurity.CLEAN -> Color(0xCC2E7D32)
-                            SourcePurity.SUSPECTED_AD -> Color(0xCCF39C12)
-                            SourcePurity.HAS_AD -> Color(0xCCE74C3C)
-                            SourcePurity.UNKNOWN -> Color.Transparent
-                        }
-                        Box(
-                            modifier = Modifier
-                                .padding(6.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(badgeColor)
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                .align(Alignment.TopStart)
-                        ) {
-                            Text(
-                                text = purityLabel,
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.W700
-                            )
-                        }
                     }
                 }
 
@@ -568,6 +538,29 @@ fun VideoCard(
             }
         }
     }
+}
+
+@Composable
+private fun SourcePurityBadge(speed: SourceSpeed) {
+    val label = SpeedTestService.purityBadgeLabel(speed) ?: return
+    val color = when (speed.purity) {
+        SourcePurity.CLEAN -> Color(0xCC2E7D32)
+        SourcePurity.SUSPECTED_AD -> Color(0xCCF39C12)
+        SourcePurity.HAS_AD -> Color(0xCCE74C3C)
+        SourcePurity.UNKNOWN -> return
+    }
+    Text(
+        text = label,
+        modifier = Modifier
+            .padding(start = 6.dp, bottom = 4.dp)
+            .background(color, RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        color = Color.White,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.W700,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 /**
