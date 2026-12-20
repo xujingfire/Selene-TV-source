@@ -2,31 +2,49 @@ package com.aitv.app.service
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.aitv.app.model.SearchResult
 import com.aitv.app.model.SourcePurity
 import com.aitv.app.model.SourceSpeed
 import com.aitv.app.model.SpeedTestState
 
 class SpeedTestRankBadgeTest {
 
+    private fun order(vararg speeds: SourceSpeed?): List<Int> {
+        val sources = speeds.indices.map { SearchResult(source = "site", id = it.toString()) }
+        val results = speeds.mapIndexedNotNull { i, speed -> speed?.let { "site+$i" to it } }.toMap()
+        return SpeedTestService.rankedSources(sources, results).map { it.id.toInt() }
+    }
+
+    @Test
+    fun faster_source_wins_even_if_resolution_is_unknown_or_lower() {
+        val faster = SourceSpeed(SpeedTestState.DONE, widthPx = 1280, speedKbps = 2048.0)
+        val slower = SourceSpeed(SpeedTestState.DONE, widthPx = 3840, speedKbps = 1900.0)
+        assertEquals(listOf(1, 0), order(slower, faster))
+        assertEquals(listOf(1, 0), order(slower, faster.copy(widthPx = 0)))
+    }
+
     @Test
     fun rank_orders_done_above_testing_above_failed() {
         val done = SourceSpeed(SpeedTestState.DONE, widthPx = 1920, speedKbps = 1000.0)
         val testing = SourceSpeed(SpeedTestState.TESTING)
         val failed = SourceSpeed(SpeedTestState.FAILED)
-        assertTrue(SpeedTestService.rank(done, 1000.0) > SpeedTestService.rank(testing, 1000.0))
-        assertTrue(SpeedTestService.rank(testing, 1000.0) > SpeedTestService.rank(failed, 1000.0))
-        assertEquals(-1.0, SpeedTestService.rank(null, 1000.0), 0.0)
-        assertEquals(-1.0, SpeedTestService.rank(testing, 1000.0), 0.0)
-        assertEquals(-2.0, SpeedTestService.rank(failed, 1000.0), 0.0)
+        assertEquals(listOf(3, 1, 2, 0), order(failed, testing, null, done))
     }
 
     @Test
-    fun rank_two_done_sorted_by_score() {
-        val hi = SourceSpeed(SpeedTestState.DONE, widthPx = 1920, speedKbps = 1000.0)
-        val lo = SourceSpeed(SpeedTestState.DONE, widthPx = 640, speedKbps = 100.0)
-        assertTrue(SpeedTestService.rank(hi, 1000.0) > SpeedTestService.rank(lo, 1000.0))
+    fun compare_raw_speed_before_resolution_even_when_display_labels_match() {
+        val hd = SourceSpeed(SpeedTestState.DONE, widthPx = 1920, speedKbps = 2048.0, speedLabel = "2.0MB/s")
+        val sd = hd.copy(widthPx = 640)
+        assertEquals(listOf(2, 1, 0), order(sd, hd, sd.copy(speedKbps = 2048.1)))
+    }
+
+    @Test
+    fun missing_or_invalid_speed_cannot_outrank_a_measured_source() {
+        val unknown = SourceSpeed(SpeedTestState.DONE, widthPx = 3840)
+        val slow = SourceSpeed(SpeedTestState.DONE, speedKbps = 1.0)
+        assertEquals(listOf(3, 0, 1, 2), order(unknown, unknown.copy(speedKbps = Double.NaN),
+            unknown.copy(speedKbps = Double.POSITIVE_INFINITY), slow))
     }
 
     @Test
@@ -66,8 +84,8 @@ class SpeedTestRankBadgeTest {
             purity = SourcePurity.HAS_AD,
             adSegmentCount = 2,
         )
-        assertTrue(SpeedTestService.rank(fastHasAd, 2000.0) > SpeedTestService.rank(slowClean, 2000.0))
-        assertEquals(SpeedTestService.rank(slowClean, 2000.0), SpeedTestService.rank(sameSpeedAd, 2000.0), 0.0001)
+        assertEquals(listOf(2, 0, 1), order(sameSpeedAd, slowClean, fastHasAd))
+        assertEquals(listOf(2, 0, 1), order(slowClean, sameSpeedAd, fastHasAd))
     }
 
     @Test

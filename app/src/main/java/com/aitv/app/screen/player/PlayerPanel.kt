@@ -140,13 +140,15 @@ fun PlayerPanel(
     val srcFocus = remember { FocusRequester() }
     val restoreFocus = remember { FocusRequester() }
     val markFocus = remember { FocusRequester() }
-    val enterContent: () -> Unit = {
+    val enterContent: () -> Boolean = {
         val fr = when (tab) {
             PanelTab.Detail -> detailFocus
             PanelTab.Episodes -> epFocus
             PanelTab.Sources -> srcFocus
         }
-        try { fr.requestFocus() } catch (_: Exception) {}
+        // 慢源重排到屏幕外时，LazyRow 可能尚未挂载当前卡片，允许方向键落到可见项。
+        val entered = runCatching { fr.requestFocus() }.getOrDefault(false)
+        entered || tab != PanelTab.Sources
     }
 
     LaunchedEffect(Unit) {
@@ -281,7 +283,7 @@ private fun PanelTabItem(
     isLast: Boolean,
     compact: Boolean,
     rightTarget: FocusRequester,
-    onEnterContent: () -> Unit,
+    onEnterContent: () -> Boolean,
     onFocused: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -297,7 +299,7 @@ private fun PanelTabItem(
                     if (isLast) right = rightTarget
                 }
                 .onKeyEvent { e ->
-                    if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionDown) { onEnterContent(); true } else false
+                    e.type == KeyEventType.KeyDown && e.key == Key.DirectionDown && onEnterContent()
                 }
                 .focusable()
                 .clip(RoundedCornerShape(9.dp))
@@ -555,7 +557,7 @@ private fun SourcesTabContent(
                 onClick = { if (speedTesting) onStopSpeedTest() else onSpeedTest() },
                 width = 124.dp,
                 height = contentHeight,
-                idleSubtitle = "测速并排序",
+                idleSubtitle = "按速度排序",
                 // 与 SourceTile 一致:LazyRow 困焦,按「上」交给 onExitUp 走清焦+回交标签栏;「下」锁住。
                 modifier = Modifier
                     .animateItem()

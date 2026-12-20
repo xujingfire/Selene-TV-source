@@ -2,6 +2,8 @@ package com.aitv.app.screen.detail
 
 import com.aitv.app.model.PlayRecord
 import com.aitv.app.model.SearchResult
+import com.aitv.app.model.SourceSpeed
+import com.aitv.app.model.SpeedTestState
 import com.aitv.app.screen.DetailEntry
 import com.aitv.app.screen.player.PlayProgress
 import org.junit.Assert.assertEquals
@@ -20,6 +22,31 @@ class DetailHistoryTest {
         entry = DetailEntry.History("A", "A", a.title, a.title, "", a.year),
         sources = listOf(a, b), selectedSourceKey = "A+A", playRecords = mapOf("B+B" to latest),
     )
+
+    @Test fun late_search_results_cannot_reset_speed_order_or_replace_the_fastest_selection() {
+        val speeds = mapOf(
+            "A+A" to SourceSpeed(SpeedTestState.DONE, widthPx = 3840, speedKbps = 1900.0),
+            "B+B" to SourceSpeed(SpeedTestState.DONE, widthPx = 1280, speedKbps = 2048.0),
+        )
+        val testing = detail.copy(speedTesting = true, speedResults = speeds)
+        assertEquals(listOf(b, a), testing.rankedSources)
+        assertEquals("A+A", testing.selectedSourceKey)
+        val finished = testing.finishSpeedTest(speeds)
+        assertEquals("B+B", finished.selectedSourceKey)
+        val c = source("C")
+        val refreshed = finished.copy(sources = listOf(a, c, b), sourcesComplete = true, playRecords = emptyMap())
+        assertEquals(listOf(b, a, c), refreshed.rankedSources)
+        assertEquals("B+B", refreshed.preferredSourceKey())
+    }
+
+    @Test fun no_measured_speed_keeps_the_existing_selection() {
+        val finished = detail.finishSpeedTest(mapOf(
+            "A+A" to SourceSpeed(SpeedTestState.FAILED),
+            "B+B" to SourceSpeed(SpeedTestState.DONE, widthPx = 3840),
+        ))
+        assertEquals("A+A", finished.selectedSourceKey)
+        assertEquals(listOf(b, a), finished.rankedSources)
+    }
 
     @Test fun latest_available_source_wins_even_if_a_different_result_loaded_first() {
         assertEquals("A+A", detail.copy(sources = listOf(a)).preferredSourceKey())

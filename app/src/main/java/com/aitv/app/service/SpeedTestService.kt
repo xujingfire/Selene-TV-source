@@ -28,10 +28,7 @@ import kotlin.coroutines.resume
  * 播放源测速优选。自 mobile 端 `lib/services/m3u8_service.dart` 迁移。
  *
  * 流程：为每个源取一条试播链接（优先第二集，更具代表性）→ 解析其 m3u8 → 并发测
- * 「分辨率」与「下载速度」→ 全部完成后按分辨率(50%) + 速度(50%) 综合打分排序。
- *
- * 与原版差异：**不测延迟**。对视频流（缓冲后顺序播放）而言 RTT 几乎不影响观感，
- * 去掉延迟后测速更快，权重也由 40/40/20 调整为 50/50。
+ * 「分辨率」与「下载速度」→ 按实测下载速度从高到低排列，同速时分辨率高的优先。
  *
  * 资源约束（避免内存峰值 / 线程占用）：
  * - 下载速度只**流式采样固定字节**（[SEGMENT_BYTE_BUDGET]），不缓冲整段 .ts；读够即关闭、中断剩余下载。
@@ -54,7 +51,6 @@ object SpeedTestService {
     private const val CALL_TIMEOUT_MS = 8000L         // 单次 HTTP 调用硬上限
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-    private const val DEFAULT_MAX_SPEED = 1024.0      // 无有效速度时的基准（1MB/s）
 
     /** 复用 MediaHttp 的连接池 / SSL，仅追加 callTimeout 硬上限。 */
     private val client by lazy {
@@ -68,6 +64,8 @@ object SpeedTestService {
 
     /** 限制同时进行抽帧与视觉分析的源数量。 */
     private val visualGate = Semaphore(MAX_CONCURRENT_VISUAL)
+
+    private fun sourceKey(source: SearchResult) = "${source.source}+${source.id}"
 
     /** 选要测的链接：优先第二集，否则第一集，无集数返回 null。 */
     fun testUrl(source: SearchResult): String? =
@@ -88,7 +86,7 @@ object SpeedTestService {
 
         sources.mapNotNull { source ->
             val url = testUrl(source) ?: return@mapNotNull null
-            val key = "${source.source}+${source.id}"
+            val key = sourceKey(source)
             urlByKey[key] = url
             async(Dispatchers.IO) {
                 // 单个源的任何异常（非法 URL、读取中断、解析失败等）都只记 FAILED，
@@ -115,10 +113,9 @@ object SpeedTestService {
             (AppDataService.isFrameWatermarkCheckEnabledSync() || AppDataService.hasAiVisionConfigSync())
         if (!needVisualVerify) return@coroutineScope
 
-        val batchMaxSpeed = maxSpeed(phase1Results.values)
         val topClean = phase1Results.entries
             .filter { it.value.state == SpeedTestState.DONE && it.value.purity == SourcePurity.CLEAN }
-            .sortedByDescending { score(it.value, batchMaxSpeed) }
+            .sortedWith(compareBy(speedOrder) { it.value })
             .take(VISUAL_TOP_K)
         if (topClean.isEmpty()) return@coroutineScope
 
@@ -259,18 +256,19 @@ object SpeedTestService {
         )
     }
 
-    /** 综合分：按分辨率 50% + 速度 50% 排序（>= 0），广告标签仅作展示参考、不降权高速源。失败源记 0。 */
-    fun score(s: SourceSpeed, maxSpeed: Double): Double {
-        if (s.state != SpeedTestState.DONE) return 0.0
-        return (qualityScore(s.widthPx) * 0.5 + speedScore(s.speedKbps, maxSpeed) * 0.5).coerceAtLeast(0.0)
-    }
+    // 直接比较未四舍五入的 KB/s。无有效速度、未测/测速中、失败依次靠后。
+    private val speedOrder = compareByDescending<SourceSpeed?> {
+        when {
+            it == null || it.state == SpeedTestState.TESTING -> -1.0
+            it.state == SpeedTestState.FAILED -> -2.0
+            it.hasMeasuredSpeed -> it.speedKbps
+            else -> 0.0
+        }
+    }.thenByDescending { if (it?.hasMeasuredSpeed == true) it.widthPx else 0 }
 
-    /** 排序键:DONE=score(>=0)、TESTING/null=-1、FAILED=-2。详情页/播放页统一重排用。 */
-    fun rank(result: SourceSpeed?, maxSpeed: Double): Double = when {
-        result == null || result.state == SpeedTestState.TESTING -> -1.0
-        result.state == SpeedTestState.FAILED -> -2.0
-        else -> score(result, maxSpeed)
-    }
+    /** 每次从原始列表稳定排序，测速回调先后和广告复核结果都不影响同速同画质的顺序。 */
+    internal fun rankedSources(sources: List<SearchResult>, results: Map<String, SourceSpeed>): List<SearchResult> =
+        if (results.isEmpty()) sources else sources.sortedWith(compareBy(speedOrder) { results[sourceKey(it)] })
 
     /** 角标文案:TESTING→「测速中」、FAILED→「超时」、DONE→「quality · speedLabel」(皆空→「未知」)。 */
     fun badgeLabel(speed: SourceSpeed): String = when (speed.state) {
@@ -309,28 +307,6 @@ object SpeedTestService {
         if (key.size != 16) return cipher
         val iv = HlsDecryptor.resolveIv(tag.ivHex, tag.mediaSequence)
         return runCatching { HlsDecryptor.decryptCbc(cipher, key, iv) }.getOrDefault(cipher)
-    }
-
-    /** 本批有效下载速度的最大值，作为速度评分的线性映射基准。 */
-    fun maxSpeed(results: Collection<SourceSpeed>): Double =
-        results.filter { it.state == SpeedTestState.DONE && it.speedKbps > 0 }
-            .maxOfOrNull { it.speedKbps } ?: DEFAULT_MAX_SPEED
-
-    // --- 评分子项 ---
-
-    private fun qualityScore(widthPx: Int): Double = when {
-        widthPx >= 3840 -> 100.0  // 4K
-        widthPx >= 2560 -> 85.0   // 2K
-        widthPx >= 1920 -> 75.0   // 1080p
-        widthPx >= 1280 -> 60.0   // 720p
-        widthPx >= 854 -> 40.0    // 480p
-        widthPx >= 640 -> 20.0    // 360p
-        else -> 0.0               // 未知
-    }
-
-    private fun speedScore(speedKbps: Double, maxSpeed: Double): Double {
-        if (speedKbps <= 0) return 30.0  // 无有效速度给默认分
-        return ((speedKbps / maxSpeed) * 100.0).coerceIn(0.0, 100.0)
     }
 
     // --- 展示文案 ---

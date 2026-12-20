@@ -51,7 +51,7 @@ internal fun SpeedTestPill(
     modifier: Modifier = Modifier,
     width: Dp = 120.dp,
     height: Dp = 180.dp,
-    idleSubtitle: String = "自动选最优源",
+    idleSubtitle: String = "自动选最快源",
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(

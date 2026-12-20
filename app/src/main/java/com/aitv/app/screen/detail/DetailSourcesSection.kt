@@ -198,7 +198,7 @@ fun DetailSourcesSection(
                             isSelected = isSelected,
                             speed = speed,
                             dimmed = speedTesting && (speed == null || speed.state == SpeedTestState.TESTING),
-                            // 测速完成后按分重排时，卡片平滑位移（签名交互）
+                            // 按下载速度重排时，卡片平滑位移。
                             modifier = Modifier
                                 .animateItem()
                                 .then(if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier),

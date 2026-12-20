@@ -9,6 +9,7 @@ import com.aitv.app.model.SourceSpeed
 import com.aitv.app.model.TmdbArt
 import com.aitv.app.screen.DetailEntry
 import com.aitv.app.service.SearchProgress
+import com.aitv.app.service.SpeedTestService
 
 /**
  * 详情页 UI 状态。单 Composable 内 mutableStateOf 持有。
@@ -32,10 +33,20 @@ data class DetailUiState(
     val tmdbArt: TmdbArt? = null,
     // TMDB 媒体引用（mediaType/tmdbId/season/imdbId）。用于片头/片尾跳过等功能。
     val tmdbRef: com.aitv.app.model.TmdbMediaRef? = null,
-    // 测速优选：key 为 source+id。speedTesting 期间禁止选源、源卡片变暗；完成后按分排序并自动选中冠军。
+    // 测速期间禁止选源，全部完成后自动选中速度最快的源。
     val speedResults: Map<String, SourceSpeed> = emptyMap(),
     val speedTesting: Boolean = false,
 ) {
+    // 搜索结束或补入新源时 sources 会被重建，始终用当前测速结果派生显示顺序。
+    val rankedSources by lazy { SpeedTestService.rankedSources(sources, speedResults) }
+
+    internal fun finishSpeedTest(results: Map<String, SourceSpeed>): DetailUiState {
+        val finished = copy(speedResults = results, speedTesting = false)
+        val fastest = finished.rankedSources.firstOrNull()?.let(::sourceKey) ?: return finished
+        if (results[fastest]?.hasMeasuredSpeed != true) return finished
+        return finished.copy(selectedSourceKey = fastest, sourcePicked = true)
+    }
+
     val selectedSource: SearchResult?
         get() = sources.firstOrNull { "${it.source}+${it.id}" == selectedSourceKey }
 

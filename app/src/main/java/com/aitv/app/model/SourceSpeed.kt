@@ -20,15 +20,14 @@ enum class SourcePurity { UNKNOWN, CLEAN, SUSPECTED_AD, HAS_AD }
 /**
  * 一个播放源的测速结果。仅内存持有，不参与序列化。
  *
- * 评分由 [com.aitv.app.service.SpeedTestService] 在拿到全部结果后基于
- * 分辨率 + 下载速度 + 纯净度权重计算（见该类）；本结构只保存原始指标与展示用文案。
+ * 按实际下载速度排序，速度相同再比较分辨率，纯净度仅供展示。
  * 不含延迟：对视频流（缓冲后顺序播放）而言 RTT 几乎不影响观感，故测速不测延迟。
  */
 data class SourceSpeed(
     val state: SpeedTestState,
-    /** 分辨率宽度（px），用于打分；未知为 0。 */
+    /** 分辨率宽度（px），未知为 0。 */
     val widthPx: Int = 0,
-    /** 下载速度（KB/s），用于打分；未知/失败为 0。 */
+    /** 下载速度（KB/s），未知/失败为 0。 */
     val speedKbps: Double = 0.0,
     /** 展示用分辨率档位，如 "1080p"；未知为空串。 */
     val quality: String = "",
@@ -40,4 +39,8 @@ data class SourceSpeed(
     val adSegmentCount: Int = 0,
     /** 纯净度判定原因简述（供调试与设置参考）。 */
     val purityReason: String = "",
-)
+) {
+    // 清单解析成功时，分片也可能一个字节都没下载到。
+    val hasMeasuredSpeed: Boolean
+        get() = state == SpeedTestState.DONE && speedKbps.isFinite() && speedKbps > 0
+}

@@ -356,11 +356,11 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     val searchCtaFocus = remember { FocusRequester() }
     val speedTestFocus = remember { FocusRequester() }
 
-    // 测速优选：并发测全部源 → 实时出分 → 全部完成后按分排序、自动选中冠军。
+    // 进度和最终结果共用同一排序，只有正常完成才自动选中最快的源。
     var speedTestJob by remember { mutableStateOf<Job?>(null) }
     val startSpeedTest: () -> Unit = handler@{
         if (state.speedTesting) return@handler
-        // 仅测有试播链接的源；其余跳过（不计入分母、不参与排序打分）
+        // 仅测有试播链接的源，其余跳过。
         val testable = state.sources.filter { SpeedTestService.testUrl(it) != null }
         if (testable.isEmpty()) return@handler
         val seed = testable.associate { sourceKey(it) to SourceSpeed(SpeedTestState.TESTING) }
@@ -373,29 +373,13 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             try {
                 SpeedTestService.testAll(testable) { key, result ->
                     acc[key] = result
-                    // 每出一条结果即实时重排：已完成按分降序居前，测速中留后(原序)，失败沉底
                     jobScope.launch(Dispatchers.Main) {
-                        val snap = HashMap(acc)
-                        val maxSpeed = SpeedTestService.maxSpeed(snap.values)
-                        val ranked = state.sources.sortedByDescending { src -> speedRank(snap[sourceKey(src)], maxSpeed) }
-                        state = state.copy(speedResults = snap, sources = ranked)
+                        state = state.copy(speedResults = HashMap(acc))
                     }
                 }
-                // 全部完成：按最终分定稿排序，自动选中冠军（失败源沉底）
-                val maxSpeed = SpeedTestService.maxSpeed(acc.values)
-                val ranked = state.sources.sortedByDescending { src -> speedRank(acc[sourceKey(src)], maxSpeed) }
-                val winnerKey = ranked
-                    .firstOrNull { acc[sourceKey(it)]?.state == SpeedTestState.DONE }
-                    ?.let { sourceKey(it) }
-                state = state.copy(
-                    sources = ranked,
-                    speedResults = HashMap(acc),
-                    selectedSourceKey = winnerKey ?: state.selectedSourceKey,
-                    sourcePicked = winnerKey != null || state.sourcePicked,
-                    speedTesting = false,
-                )
+                state = state.finishSpeedTest(HashMap(acc))
             } catch (e: CancellationException) {
-                // 用户打断：清掉未完成项（避免「测速中」角标冻结），保留已出结果，不重排、不改选中
+                // 用户打断时仅保留已完成项，保留当前选择。
                 val settled = acc.filterValues { it.state != SpeedTestState.TESTING }
                 state = state.copy(speedResults = HashMap(settled), speedTesting = false)
                 throw e
@@ -500,7 +484,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         playerLaunch = PlayerLaunch(
             title = state.heroInfo?.title?.takeIf { it.isNotBlank() } ?: state.entry.title,
             heroInfo = state.heroInfo,
-            sources = state.sources,
+            sources = state.rankedSources,
             selectedSourceKey = sourceKey(source),
             episodeIndex = epIndex,
             startPositionMs = startMs.coerceAtLeast(0),
@@ -744,7 +728,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                         },
                     ) {
                         com.aitv.app.screen.detail.DetailSourcesSection(
-                            sources = state.sources,
+                            sources = state.rankedSources,
                             selectedSourceKey = state.selectedSourceKey,
                             playRecords = state.playRecords,
                             progress = state.sourcesProgress,
@@ -913,10 +897,3 @@ private fun HeroErrorState(message: String, onRetry: () -> Unit, modifier: Modif
         }
     }
 }
-
-/**
- * 测速排序键（越大越靠前）：已完成→综合分(0~100)；测速中/未测→ -1（沉到已完成之后、保持原序）；
- * 失败→ -2（最底）。实时重排与最终定稿共用，保证两阶段排序口径一致。
- */
-private fun speedRank(result: SourceSpeed?, maxSpeed: Double): Double =
-    SpeedTestService.rank(result, maxSpeed)

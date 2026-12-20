@@ -79,12 +79,15 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.aitv.app.model.PlayHistory
 import com.aitv.app.model.PlayRecord
+import com.aitv.app.model.SourceSpeed
+import com.aitv.app.model.SpeedTestState
 import com.aitv.app.screen.detail.sourceKey
 import com.aitv.app.service.AdCorrection
 import com.aitv.app.service.AdSkipService
 import com.aitv.app.service.AdTimeline
 import com.aitv.app.service.AppDataService
 import com.aitv.app.service.ManualAdMarker
+import com.aitv.app.service.SpeedTestService
 import com.aitv.app.ui.DialogButton
 
 private const val SEEK_STEP_MS = 10_000L
@@ -144,9 +147,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var interactionTick by remember { mutableIntStateOf(0) }
     var flashTick by remember { mutableIntStateOf(0) }
     var flashVisible by remember { mutableStateOf(false) }
-    var sources by remember { mutableStateOf(launch.sources) }
     var speedTesting by remember { mutableStateOf(false) }
-    var speedResults by remember { mutableStateOf<Map<String, com.aitv.app.model.SourceSpeed>>(emptyMap()) }
+    var speedResults by remember { mutableStateOf<Map<String, SourceSpeed>>(emptyMap()) }
+    val sources = remember(launch.sources, speedResults) {
+        SpeedTestService.rankedSources(launch.sources, speedResults)
+    }
     var speedTestJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 播放倍速 + 唤出弹窗状态。speed 变化 → 推到 controller（ExoPlayer/MPV 各自原生 API）。
     var playbackSpeed by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
@@ -285,44 +290,33 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
 
     fun openPanel() { controlsVisible = true; panelTab = PanelTab.Detail; panelOpen = true }
 
-    // 优选测速:并发测速 → 实时按分重排面板 sources → 每源出分;完成「只重排不切源」(不动 currentSourceKey)。
+    // 按下载速度实时重排换源面板，保持当前播放源不变。
     val startSpeedTest: () -> Unit = handler@{
         if (speedTesting) return@handler
-        val testable = sources.filter { com.aitv.app.service.SpeedTestService.testUrl(it) != null }
+        val testable = sources.filter { SpeedTestService.testUrl(it) != null }
         if (testable.isEmpty()) return@handler
-        val seed = testable.associate {
-            sourceKey(it) to com.aitv.app.model.SourceSpeed(com.aitv.app.model.SpeedTestState.TESTING)
-        }
+        val seed = testable.associate { sourceKey(it) to SourceSpeed(SpeedTestState.TESTING) }
         speedResults = seed
         speedTesting = true
         speedTestJob = scope.launch {
             val jobScope = this
             val acc = java.util.concurrent.ConcurrentHashMap(seed)
             try {
-                com.aitv.app.service.SpeedTestService.testAll(testable) { key, result ->
+                SpeedTestService.testAll(testable) { key, result ->
                     acc[key] = result
                     jobScope.launch(kotlinx.coroutines.Dispatchers.Main) {
-                        val snap = HashMap(acc)
-                        val maxSpeed = com.aitv.app.service.SpeedTestService.maxSpeed(snap.values)
-                        sources = sources.sortedByDescending {
-                            com.aitv.app.service.SpeedTestService.rank(snap[sourceKey(it)], maxSpeed)
-                        }
-                        speedResults = snap
+                        speedResults = HashMap(acc)
                     }
-                }
-                val maxSpeed = com.aitv.app.service.SpeedTestService.maxSpeed(acc.values)
-                sources = sources.sortedByDescending {
-                    com.aitv.app.service.SpeedTestService.rank(acc[sourceKey(it)], maxSpeed)
                 }
                 speedResults = HashMap(acc)
                 speedTesting = false
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                speedResults = HashMap(acc.filterValues { it.state != com.aitv.app.model.SpeedTestState.TESTING })
+            } catch (e: CancellationException) {
+                speedResults = acc.filterValues { it.state != SpeedTestState.TESTING }
                 speedTesting = false
                 throw e
             } catch (e: Exception) {
                 android.util.Log.e("PlayerScreen", "测速优选异常中止", e)
-                speedResults = HashMap(acc.filterValues { it.state != com.aitv.app.model.SpeedTestState.TESTING })
+                speedResults = acc.filterValues { it.state != SpeedTestState.TESTING }
                 speedTesting = false
             }
         }
